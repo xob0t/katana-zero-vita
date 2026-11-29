@@ -24,6 +24,8 @@
 #define NETFLIX_EVENT_SOCIAL 70
 #define NETFLIX_PLAYER_ID "vita"
 #define NETFLIX_ACCESS_GAINED 1.0
+// ErrorCodes.BlobStore.BLOB_NAME_NOT_FOUND: the SDK's read result for a slot that was never written
+#define NETFLIX_BLOB_NAME_NOT_FOUND -1001.0
 
 extern char data_path[256];
 extern double jni_double;
@@ -257,8 +259,13 @@ void *netflix_call(void *ext) {
 		char *data = NULL;
 		nfx_wait_slot(arg0);
 		int err = nfx_read_slot(arg0, &data);
-		debugPrintf("Nfxa: read slot %s (%s)\n", arg0, err ? "failed" : data ? "found" : "empty");
-		nfx_send_event("Nfx_cloudRead", data ? "string" : NULL, data, "error", (double)err);
+		debugPrintf("Nfxa: read slot %s (%s)\n", arg0, err ? "failed" : data ? "found" : "not found");
+		// A slot that was never written is an error, as from the SDK (its read result needs a blob). With error 0
+		// and no string, the game takes an empty options slot (written only from the options menu) for a profile
+		// without options: it clears them, zeroes its save format version, rejects the cloud savegame as
+		// corrupt and loses the progress on every launch (issue #142).
+		double code = err ? (double)err : data ? 0.0 : NETFLIX_BLOB_NAME_NOT_FOUND;
+		nfx_send_event("Nfx_cloudRead", data ? "string" : NULL, data, "error", code);
 		free(data);
 		return nfx_return_double(1.0);
 	} else if (!strcmp(m, "NfxaCloudWrite")) {
