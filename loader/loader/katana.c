@@ -933,6 +933,74 @@ gml_rvalue *instance_var(void *self, int *var) {
 	return v && v->kind == 0 ? v : NULL;
 }
 
+/*
+ * Two levels keep their replay even on the speedrun path: obj_level_complete Create starts with
+ * "if (instance_exists(obj_mansion4_tracker) || instance_exists(obj_chinatown1_tracker)) exit", before the skip, so
+ * the replay plays there (room_chinatown_1, the Headhunter fight, and room_mansion_4). A tracker that is armed (set,
+ * user event 0: the frame and the player's state at a story moment) and not yet triggered watches the playback and,
+ * at that frame, stops the replay and puts the player and the Headhunter back into the room. Unarmed, it is a plain
+ * end-of-level replay. Without a recording that replay starts at frame -1 (the frame count is 0) and obj_record
+ * Draw dereferences a null element of object_count[-1]: the game crashed walking out of chinatown_1 after the
+ * Headhunter fight (#144). For an unarmed or triggered tracker the trackers are hidden from instance_exists while
+ * Create runs, so the level takes the skip like every other one. An armed tracker keeps the game's path; the frame is
+ * then kept at 0 or above in Draw (below), where the tracker's playback_frame >= trigger_frame (0) can still fire.
+ * exp_trackerreplay keeps the original Create.
+ */
+static int *var_set, *var_triggered, *var_playback_frame;
+static int obj_ct1_tracker = -2, obj_m4_tracker = -2;
+static runner_function **lc_functions;
+static const int *fn_instance_exists;
+static builtin_fn lc_orig_instance_exists;
+static event_func orig_ct1_tracker_step, orig_m4_tracker_step;
+static uint32_t tracker_tick[2]; // the tick each tracker last stepped
+static int tracker_state[2]; // after that Step: 1 armed and not triggered (or unreadable), 0 not
+static unsigned replay_frame_clamps;
+
+// A bool or real instance variable as 0/1, -1 if missing
+static int instance_flag(void *self, int *var) {
+	gml_rvalue *(*vwrite)(void *, int) = (*(void ***)self)[3];
+	gml_rvalue *v = var ? vwrite(self, var[1]) : NULL;
+	if (!v || ((v->kind & 0xffffff) != 0 && (v->kind & 0xffffff) != 13))
+		return -1;
+	return v->val != 0.0;
+}
+
+// Read right after the Step (which may destroy the tracker once triggered), not when obj_level_complete is created
+static void tracker_note(int i, void *self) {
+	int set = instance_flag(self, var_set), triggered = instance_flag(self, var_triggered);
+	tracker_state[i] = set != 0 && triggered != 1;
+	tracker_tick[i] = *frame_count;
+}
+static void ct1_tracker_step(void *self, void *other) {
+	orig_ct1_tracker_step(self, other);
+	tracker_note(0, self);
+}
+static void m4_tracker_step(void *self, void *other) {
+	orig_m4_tracker_step(self, other);
+	tracker_note(1, self);
+}
+
+static int is_tracker_ref(const gml_rvalue *arg) {
+	int index;
+	if ((arg->kind & 0xffffff) == 15)
+		memcpy(&index, &arg->val, 4);
+	else if ((arg->kind & 0xffffff) == 0)
+		index = (int)arg->val;
+	else
+		return 0;
+	return index >= 0 && (index == obj_ct1_tracker || index == obj_m4_tracker);
+}
+
+static void instance_exists_no_trackers(gml_rvalue *result, void *self, void *other, int argc, gml_rvalue *args) {
+	if (argc == 1 && is_tracker_ref(&args[0])) {
+		result->val = 0.0;
+		result->flags = 0;
+		result->kind = 13;
+		return;
+	}
+	lc_orig_instance_exists(result, self, other, argc, args);
+}
+
 static void level_complete_create_noreplay(void *self, void *other) {
 	gml_rvalue *a = global_var(var_speedrun), *b = global_var(var_speedrun_skip_replay);
 	gml_rvalue sa, sb;
@@ -941,7 +1009,31 @@ static void level_complete_create_noreplay(void *self, void *other) {
 		sb = *b;
 		a->val = b->val = 1.0;
 	}
+	if (obj_ct1_tracker == -2) {
+		int (*object_find)(const char *) = (void *)so_symbol(&yoyoloader_mod, "_Z11Object_FindPKc");
+		obj_ct1_tracker = object_find ? object_find("obj_chinatown1_tracker") : -1;
+		obj_m4_tracker = object_find ? object_find("obj_mansion4_tracker") : -1;
+	}
+	// Only a tracker that stepped this tick counts (obj_level_complete is created in obj_record's Draw)
+	runner_function *ie = lc_functions && fn_instance_exists ? *lc_functions + fn_instance_exists[1] : NULL;
+	int hide = 0;
+	for (int i = 0; i < 2; i++)
+		if (tracker_tick[i] && tracker_tick[i] == *frame_count) {
+			if (tracker_state[i]) {
+				hide = 0;
+				debugPrintf("replays off: level end with an armed replay tracker, the game's replay kept\n");
+				break;
+			}
+			hide = ie && (obj_ct1_tracker >= 0 || obj_m4_tracker >= 0);
+		}
+	if (hide) {
+		lc_orig_instance_exists = (builtin_fn)ie->func;
+		ie->func = (void *)instance_exists_no_trackers;
+		debugPrintf("replays off: level end with an unarmed replay tracker, replay skipped like other levels\n");
+	}
 	orig_level_complete_create(self, other);
+	if (hide)
+		ie->func = (void *)lc_orig_instance_exists;
 	if (a && b) {
 		// Re-fetch: the event may have reallocated the global variable table
 		gml_rvalue *a2 = global_var(var_speedrun), *b2 = global_var(var_speedrun_skip_replay);
@@ -953,6 +1045,13 @@ static void level_complete_create_noreplay(void *self, void *other) {
 }
 
 static void record_draw_noreplay(void *self, void *other) {
+	// Nothing is recorded, so a playback frame below 0 (frame count 0, minus one) reads before the arrays (#144)
+	gml_rvalue *pf = var_playback_frame ? instance_var(self, var_playback_frame) : NULL;
+	if (pf && pf->val < 0.0) {
+		pf->val = 0.0;
+		if (!replay_frame_clamps++)
+			debugPrintf("replays off: replay frame below 0 kept at 0\n");
+	}
 	gml_rvalue *r = global_var(var_skip_rewind);
 	gml_rvalue sr;
 	if (r) {
@@ -1053,8 +1152,21 @@ static void patch_performance() {
 		if (var_speedrun && var_speedrun_skip_replay &&
 			(orig = gml_replace(table, "gml_Object_obj_level_complete_Create_0", level_complete_create_noreplay)))
 			orig_level_complete_create = orig;
+		var_playback_frame = (int *)so_symbol(&yoyoloader_mod, "g_VAR_playback_frame");
 		if (var_skip_rewind && (orig = gml_replace(table, "gml_Object_obj_record_Draw_0", record_draw_noreplay)))
 			orig_record_draw = orig;
+		// The two levels whose replay a tracker may turn into a story moment (see level_complete_create_noreplay)
+		var_set = (int *)so_symbol(&yoyoloader_mod, "g_VAR_set");
+		var_triggered = (int *)so_symbol(&yoyoloader_mod, "g_VAR_triggered");
+		lc_functions = (runner_function **)so_symbol(&yoyoloader_mod, "the_functions");
+		fn_instance_exists = (const int *)so_symbol(&yoyoloader_mod, "g_FUNC_instance_exists");
+		if (orig_level_complete_create && var_set && var_triggered && lc_functions && fn_instance_exists &&
+				!exp_flag("trackerreplay")) {
+			orig_ct1_tracker_step = gml_replace(table, "gml_Object_obj_chinatown1_tracker_Step_0", ct1_tracker_step);
+			orig_m4_tracker_step = gml_replace(table, "gml_Object_obj_mansion4_tracker_Step_0", m4_tracker_step);
+		}
+		if (!orig_ct1_tracker_step || !orig_m4_tracker_step)
+			debugPrintf("replays off: tracker levels (chinatown_1, mansion_4) NOT handled\n");
 		if (debugMode && exp_flag("bunkertrace")) {
 			replaymaster_ev[0] = gml_replace(table, "gml_Object_obj_bunker_replaymaster_Other_4", replaymaster_trace4);
 			replaymaster_ev[1] = gml_replace(table, "gml_Object_obj_bunker_replaymaster_Other_10", replaymaster_trace10);
