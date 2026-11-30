@@ -59,6 +59,8 @@ NEW_SDK_MEMBERS = ("*/arm-vita-eabi/include/psp2*", "*/arm-vita-eabi/include/vit
 
 # Our vitaGL changes (patches/vitagl.patch) are made against this commit
 VITAGL_COMMIT = "788c61d527cfafc3a11bab5870c9f1bf0132ec26"
+# patches/opensles.patch is made against this commit (upstream's Nov 29 2026 audio rework no longer takes it)
+OPENSLES_COMMIT = "e35b0630ac4c9091db63374d5c111d719887dde9"
 VITAGL_FLAGS = ("DEPTH_STENCIL_HACK=1", "SOFTFP_ABI=1", "NO_DEBUG=1", "SHARED_RENDERTARGETS=1", "NO_SPLASHSCREEN=1",
                 "ENABLE_LEGACY_PIPELINE=1", "HAVE_SHADER_CACHE=1")
 REPOS = {
@@ -273,6 +275,13 @@ def fetch(build, name):
     return build / name
 
 
+def checkout_pinned(repo, commit):
+    head = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True, check=True)
+    if head.stdout.strip() != commit:
+        git(repo, "fetch", "-q", "--depth", "1", "origin", commit)
+        git(repo, "checkout", "-q", commit)
+
+
 def apply_patch(repo, patch):
     """Applies patch if it applies cleanly; otherwise it must already be applied."""
     if git(repo, "apply", "--check", patch, check=False, quiet=True):
@@ -298,7 +307,8 @@ def stale_vitagl(repo):
 
 def deps_inputs(sdk):
     files = ["patches/vitagl.patch", "patches/opensles.patch", *REPO_LIBS]
-    return {"sdk": sdk.as_posix(), "vitagl_commit": VITAGL_COMMIT, "vitagl_flags": list(VITAGL_FLAGS),
+    return {"sdk": sdk.as_posix(), "vitagl_commit": VITAGL_COMMIT, "opensles_commit": OPENSLES_COMMIT,
+            "vitagl_flags": list(VITAGL_FLAGS),
             "repos": {name: list(v) for name, v in REPOS.items()},
             "files": {f: sha256(ROOT / f) for f in files}}
 
@@ -374,10 +384,7 @@ def setup_deps(sdk, build, jobs, env, make_exe):
     make("-C", src, *j, "install")
 
     src = fetch(build, "vitaGL")
-    head = subprocess.run(["git", "-C", src, "rev-parse", "HEAD"], capture_output=True, text=True, check=True)
-    if head.stdout.strip() != VITAGL_COMMIT:
-        git(src, "fetch", "-q", "--depth", "1", "origin", VITAGL_COMMIT)
-        git(src, "checkout", "-q", VITAGL_COMMIT)
+    checkout_pinned(src, VITAGL_COMMIT)
     patch = ROOT / "patches" / "vitagl.patch"
     state = vitagl_patch_state(src, patch)
     if state == "apply":
@@ -390,6 +397,7 @@ def setup_deps(sdk, build, jobs, env, make_exe):
     make("-C", src, *VITAGL_FLAGS, *j, "install")
 
     src = fetch(build, "opensles")
+    checkout_pinned(src, OPENSLES_COMMIT)
     # Larger output grain and a high-priority playback thread: the stock 128-frame port crackles under load
     apply_patch(src, ROOT / "patches" / "opensles.patch")
     make("-C", src / "libopensles", *j, "install")
