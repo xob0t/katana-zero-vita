@@ -140,7 +140,7 @@ Files are in `loader/loader/`. "Exact" means bit-identical game state and draws,
 | Mansion flashlights: obj_flashlightmaster user event 2 | `flashlight_native.c` | none | `exp_flashlightnative0` | `exp_flashlightverify`, `exp_flashlightfault` (negative control), `exp_flashlightflags` (prints flag differences), `exp_flashlightab`, `exp_flashlightprof` | Exact native |
 | `move_contact_solid` (Dragon dash aim) | `move_contact_native.c` | none | `exp_movecontact0` | `exp_mcverify`, `exp_mcdiff`, `exp_mcdiffbreak`, `exp_mcab`, `exp_mcprof` | Exact native |
 | `place_meeting` / `instance_place` (`Command_InstancePlace`): probe box without moving the caller, candidate test native | `place_native.c` | none | `exp_placenative0`; `exp_placecmd0` keeps only the candidate test | `exp_placeverify`, `exp_placeverifyfault` (negative control), `exp_placeab`, `exp_placeprof` | Exact native |
-| No replays or death rewind | `katana.c` | `replays` | none | `exp_bunkerreplay`, `exp_bunkertrace` | Visible |
+| No replays or death rewind | `katana.c` | `replays` | none | `exp_bunkerreplay`, `exp_bunkertrace`, `exp_trackerreplay` (the replay-tracker levels chinatown_1 and mansion_4 keep the game's replay at an unarmed tracker) | Visible |
 
 ### Bike chase
 
