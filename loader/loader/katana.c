@@ -1026,6 +1026,9 @@ static void level_complete_create_noreplay(void *self, void *other) {
 			}
 			hide = ie && (obj_ct1_tracker >= 0 || obj_m4_tracker >= 0);
 		}
+	// A nested obj_level_complete Create (none in the stock game) must not save the wrapper as the original
+	if (hide && ie->func == (void *)instance_exists_no_trackers)
+		hide = 0;
 	if (hide) {
 		lc_orig_instance_exists = (builtin_fn)ie->func;
 		ie->func = (void *)instance_exists_no_trackers;
@@ -1160,13 +1163,16 @@ static void patch_performance() {
 		var_triggered = (int *)so_symbol(&yoyoloader_mod, "g_VAR_triggered");
 		lc_functions = (runner_function **)so_symbol(&yoyoloader_mod, "the_functions");
 		fn_instance_exists = (const int *)so_symbol(&yoyoloader_mod, "g_FUNC_instance_exists");
-		if (orig_level_complete_create && var_set && var_triggered && lc_functions && fn_instance_exists &&
-				!exp_flag("trackerreplay")) {
-			orig_ct1_tracker_step = gml_replace(table, "gml_Object_obj_chinatown1_tracker_Step_0", ct1_tracker_step);
-			orig_m4_tracker_step = gml_replace(table, "gml_Object_obj_mansion4_tracker_Step_0", m4_tracker_step);
+		if (exp_flag("trackerreplay"))
+			debugPrintf("replays off: tracker levels (chinatown_1, mansion_4) keep the game's replay (exp_trackerreplay)\n");
+		else {
+			if (orig_level_complete_create && var_set && var_triggered && lc_functions && fn_instance_exists) {
+				orig_ct1_tracker_step = gml_replace(table, "gml_Object_obj_chinatown1_tracker_Step_0", ct1_tracker_step);
+				orig_m4_tracker_step = gml_replace(table, "gml_Object_obj_mansion4_tracker_Step_0", m4_tracker_step);
+			}
+			if (!orig_ct1_tracker_step || !orig_m4_tracker_step)
+				debugPrintf("replays off: tracker levels (chinatown_1, mansion_4) NOT handled\n");
 		}
-		if (!orig_ct1_tracker_step || !orig_m4_tracker_step)
-			debugPrintf("replays off: tracker levels (chinatown_1, mansion_4) NOT handled\n");
 		if (debugMode && exp_flag("bunkertrace")) {
 			replaymaster_ev[0] = gml_replace(table, "gml_Object_obj_bunker_replaymaster_Other_4", replaymaster_trace4);
 			replaymaster_ev[1] = gml_replace(table, "gml_Object_obj_bunker_replaymaster_Other_10", replaymaster_trace10);
