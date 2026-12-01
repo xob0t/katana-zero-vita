@@ -24,8 +24,15 @@
  * - The game's time factor global.fr (slow motion; 0 during hit-stop) is doubled right after obj_master and
  *   obj_cutscene_master user event 0 set it each tick. Before those run, a value we doubled is put back, so a
  *   controller that keeps the previous value (pause) does not double it again.
- * - The hit-stop counter (freeze_timer of those controllers) counts two ticks per tick, and so do the level timer
- *   (global.time -= 1) and global.wait in obj_master's user event 0 (count_twice).
+ * - The hit-stop counter (freeze_timer of those controllers) counts two ticks per tick (the extra tick taken after
+ *   user event 0 so a 1-tick freeze like obj_headhunter_deathfx's screen_freeze(1) still freezes its tick), and so do
+ *   the level timer (global.time -= 1) and global.wait in obj_master's user event 0 (count_twice).
+ * - Events whose physics break at global.fr = 2 are sub-stepped twice at the undoubled 60 Hz fr (t30_game_fr):
+ *   the four bosses' Step_0 (obj_headhunter, obj_kissyface, obj_V_fight, obj_psychboss_1 — all damp with
+ *   hsp *= 0.75 * fr, which multiplies by 1.5 at fr = 2, and Headhunter's diefly wall-slam checks 6 px while
+ *   ragdoll_physics bounces 9 px at fr = 2) and the 16 bouncing-physics objects (severed heads including
+ *   obj_flyinghead_headhunter, boss grenades, shrapnel, debris — place_meeting tests x + hsp / y + vsp without * fr
+ *   before moving x += hsp * fr / y += vsp * fr, tunneling through floors and walls at fr = 2).
  * - The player's animation runs with fr = 1 (player_animation overrides it around animation_code): 2 here (the entry
  *   hook on animation_code is fx_rate.c's when it has one, which calls combat30_animation_code).
  * - The runner's built-in clocks run twice per tick: sprite animation (Instance_Animate: runner_fast.c's native one
@@ -47,8 +54,8 @@
  *
  * Debug: exp_c30all puts every room with a time controller at 30 (testing), exp_c30trace logs global.slowdown each
  * tick it moves ([C30SLOW]) and global.time every 30 ticks ([C30TIME]), to compare in ticks with a 60 run.
- * exp_c30anim0, exp_c30alarm0, exp_c30freeze0, exp_c30timer0, exp_c30text0 and exp_c30slowmo0 turn one conversion
- * off; exp_c30menu0 leaves the menu row out.
+ * exp_c30anim0, exp_c30alarm0, exp_c30freeze0, exp_c30timer0, exp_c30text0, exp_c30slowmo0 and exp_c30substep0 turn
+ * one conversion off; exp_c30menu0 leaves the menu row out.
  */
 
 #include <vitasdk.h>
@@ -71,7 +78,7 @@ int combat30_menu = -1; // the menu's saved choice (combat30.cfg in the save fol
 int c30_active;        // this tick runs at 30 ticks/s with the time doubled
 int c30_anim = 1;      // Instance_Animate twice per tick (runner_fast.c reads it)
 int c30_installed;     // everything the conversion needs is hooked
-static int c30_all, c30_alarm, c30_freeze, c30_text2, c30_trace, c30_timer;
+static int c30_all, c30_alarm, c30_freeze, c30_text2, c30_trace, c30_timer, c30_substep;
 static int room_combat;          // the current room has enemies or a boss
 static int room_on;              // and runs at 30 (the setting as it was at the room's first tick)
 static int decided_room = -2;    // the room it was made for
@@ -89,7 +96,7 @@ static int (*object_find)(const char *name);
 static const char *(*room_name)(int index);
 static runner_function **functions, **current_function;
 static const int *fn_instance_exists;
-unsigned c30_switches, c30_textbox_doubled, c30_bullettime_doubled, c30_alarm_doubled;
+unsigned c30_switches, c30_textbox_doubled, c30_bullettime_doubled, c30_alarm_doubled, c30_substepped;
 
 // Rooms count as combat rooms with any of these at their first tick (obj_enemy covers its children)
 static const char *const combat_objects[] = {
@@ -250,13 +257,17 @@ static void time_controller(event_func orig, void *self, void *other) {
 	if (t30_fr_scaled && fr && fr->kind == 0 && fr->val == t30_scaled_fr)
 		fr->val = t30_game_fr;
 	t30_fr_scaled = 0;
-	gml_rvalue *freeze;
-	if (c30_active && c30_freeze && (freeze = instance_var(self, var_freeze_timer)) && freeze->val >= 1)
-		freeze->val -= 1;
+	gml_rvalue *freeze = instance_var(self, var_freeze_timer);
+	double freeze_before = freeze ? freeze->val : 0.0;
 	double time_before = global_or(var_time, -1e9), wait_before = global_or(var_wait, -1e9);
 	depth++;
 	orig(self, other);
 	depth--;
+	// Count the second tick of hit-stop AFTER orig so a 1-tick freeze (screen_freeze(1), e.g. obj_headhunter_deathfx)
+	// still freezes this tick instead of dropping 1 -> 0 before obj_master sees it.
+	if (c30_active && c30_freeze && freeze_before > 0.0 && (freeze = instance_var(self, var_freeze_timer)) &&
+			freeze->val > 0.0)
+		freeze->val = freeze->val > 1.0 ? freeze->val - 1.0 : 0.0;
 	if (c30_active && c30_timer) {
 		count_twice(var_time, time_before);
 		count_twice(var_wait, wait_before);
@@ -367,6 +378,71 @@ static void instance_animate(void *inst) {
 		orig_instance_animate(inst);
 }
 
+/*
+ * Sub-step events that break when global.fr == 2:
+ * - The four bosses' Step_0 (obj_headhunter, obj_kissyface, obj_V_fight, obj_psychboss_1): all four damp velocity with
+ *   `hsp *= 0.75 * global.fr` (and Kissyface `0.5 * global.fr`), which becomes `hsp *= 1.5` (exponential runaway) at
+ *   fr = 2; Headhunter's diefly state also checks `place_meeting(x + dir * 6, y, obj_block)` while ragdoll_physics
+ *   bounces her `-lunge_speed / 4 * fr` (-9 px > 6 px at fr = 2), preventing the wall-slam cutscene from firing.
+ * - The 16 bouncing-physics objects (severed heads including obj_flyinghead_headhunter, boss grenades, shrapnel, and
+ *   physics debris): their collision checks test `place_meeting(x + hsp, y, obj_block)` and
+ *   `place_meeting(x, y + vsp, obj_block)` without `* global.fr`, then move `x += hsp * global.fr`,
+ *   `y += vsp * global.fr`, tunneling straight through floors and walls at fr = 2.
+ * Running each event twice at the undoubled 60 Hz fr (t30_game_fr) keeps both ticks exact.
+ */
+#define SUBSTEP_EVENTS(X) \
+	X(0,  headhunter_step,  "gml_Object_obj_headhunter_Step_0") \
+	X(1,  kissyface_step,   "gml_Object_obj_kissyface_Step_0") \
+	X(2,  v_fight_step,     "gml_Object_obj_V_fight_Step_0") \
+	X(3,  psychboss1_step,  "gml_Object_obj_psychboss_1_Step_0") \
+	X(4,  fh_headhunter,    "gml_Object_obj_flyinghead_headhunter_Other_10") \
+	X(5,  fh_kissyface,     "gml_Object_obj_flyinghead_kissyface_Other_10") \
+	X(6,  fh_generic,       "gml_Object_obj_flyinghead_Other_10") \
+	X(7,  fh_part,          "gml_Object_obj_flyingheadhunterpart_Other_10") \
+	X(8,  fh_leviathan,     "gml_Object_obj_flyingleviathan_Other_10") \
+	X(9,  rollinghead,      "gml_Object_obj_rollinghead_Other_10") \
+	X(10, hh_grenade,       "gml_Object_obj_headhunter_grenade_bounce_Other_10") \
+	X(11, kf_grenade,       "gml_Object_obj_kissyface_grenade_bounce_Other_10") \
+	X(12, grenade_shrapnel, "gml_Object_obj_grenade_shrapnel_Step_0") \
+	X(13, bone,             "gml_Object_obj_bone_Other_10") \
+	X(14, brain,            "gml_Object_obj_brain_Other_10") \
+	X(15, cigarette,        "gml_Object_obj_cigarette_Other_10") \
+	X(16, glassshard,       "gml_Object_obj_glassshard_Other_10") \
+	X(17, pokercard,        "gml_Object_obj_pokercard_Other_10") \
+	X(18, rubble,           "gml_Object_obj_rubble_Other_10") \
+	X(19, shell,            "gml_Object_obj_shell_Other_10")
+
+#define N_SUBSTEP 20
+static event_func orig_substep[N_SUBSTEP];
+
+static void substep_run(event_func orig, void *self, void *other) {
+	gml_rvalue *fr;
+	if (!c30_active || !c30_substep || !t30_fr_scaled || t30_game_fr == 0.0 ||
+			!(fr = global_var(var_fr)) || fr->kind != 0 || fr->val != t30_scaled_fr) {
+		orig(self, other);
+		return;
+	}
+	double game_fr = t30_game_fr, scaled_fr = t30_scaled_fr;
+	fr->val = game_fr;
+	orig(self, other);
+	// Second 60 Hz sub-step: skip if pass 1 destroyed/deactivated the instance (flags +0x7c) or overwrote global.fr
+	fr = global_var(var_fr);
+	if (!(*(uint32_t *)((char *)self + 0x7c) & 3) && fr && fr->kind == 0 && fr->val == game_fr) {
+		orig(self, other);
+		fr = global_var(var_fr);
+	}
+	if (fr && fr->kind == 0 && fr->val == game_fr)
+		fr->val = scaled_fr;
+	c30_substepped++;
+}
+
+#define DEF_SUBSTEP(idx, fn, sym) \
+	static void substep_##fn(void *self, void *other) { \
+		substep_run(orig_substep[idx], self, other); \
+	}
+SUBSTEP_EVENTS(DEF_SUBSTEP)
+#undef DEF_SUBSTEP
+
 static void handle_alarm(void) {
 	orig_handle_alarm();
 	if (c30_active && c30_alarm) {
@@ -377,11 +453,12 @@ static void handle_alarm(void) {
 }
 
 void combat30_report(int frames) {
-	static unsigned last[4];
-	unsigned now[4] = { c30_switches, c30_textbox_doubled, c30_bullettime_doubled, c30_alarm_doubled };
+	static unsigned last[5];
+	unsigned now[5] = { c30_switches, c30_textbox_doubled, c30_bullettime_doubled, c30_alarm_doubled, c30_substepped };
 	if (debugMode && frames > 0 && memcmp(now, last, sizeof(now)) && c30_installed)
-		debugPrintf("[COMBAT30] %s ticks/s | switches %u, passive textbox x2 %u, slow-mo x2 %u, alarm passes x2 %u\n",
-			c30_active ? "30" : "60", now[0], now[1] - last[1], now[2] - last[2], now[3] - last[3]);
+		debugPrintf("[COMBAT30] %s ticks/s | switches %u, passive textbox x2 %u, slow-mo x2 %u, alarm passes x2 %u, "
+			"substep x2 %u\n",
+			c30_active ? "30" : "60", now[0], now[1] - last[1], now[2] - last[2], now[3] - last[3], now[4] - last[4]);
 	memcpy(last, now, sizeof(last));
 }
 
@@ -412,10 +489,19 @@ void combat30_install(gml_func_entry *table) {
 	c30_alarm = !exp_flag("c30alarm0");
 	c30_anim = !exp_flag("c30anim0");
 	c30_text2 = var_text_complete && !exp_flag("c30text0");
+	c30_substep = !exp_flag("c30substep0");
 	// The time controllers last (outermost), after pc_rules.c's obj_master wrapper
 	orig_master_user0 = gml_replace(table, "gml_Object_obj_master_Other_10", master_user0);
 	orig_cutscene_master_user0 = gml_replace(table, "gml_Object_obj_cutscene_master_Other_10", cutscene_master_user0);
 	orig_passive_textbox_user0 = gml_replace(table, "gml_Object_obj_passive_textbox_Other_10", passive_textbox_user0);
+	int substep_hooked = 0;
+#define HOOK_SUBSTEP(idx, fn, sym) \
+	do { \
+		orig_substep[idx] = gml_replace(table, sym, substep_##fn); \
+		if (orig_substep[idx]) substep_hooked++; \
+	} while (0);
+	SUBSTEP_EVENTS(HOOK_SUBSTEP)
+#undef HOOK_SUBSTEP
 	if (!orig_passive_textbox_user0)
 		c30_text2 = 0;
 	orig_player_animation = entry_hook(so_symbol(&yoyoloader_mod,
@@ -438,12 +524,13 @@ void combat30_install(gml_func_entry *table) {
 	// 30 ticks/s needs both time controllers (global.fr doubled): without them it never activates
 	c30_installed = orig_master_user0 && orig_cutscene_master_user0;
 	debugPrintf("30 fps in combat: %s, %s (menu %d, yyl.cfg combat30 %d); master %s, cutscene master %s, player "
-		"animation %s, alarms %s, hit-stop %s, level timer %s, passive textboxes %s, slow motion %s\n",
+		"animation %s, alarms %s, hit-stop %s, level timer %s, passive textboxes %s, slow motion %s, substep %d/%d%s\n",
 		c30_installed ? "installed" : "NOT installed", combat30_on ? "ON" : "OFF", combat30_menu, combat30_cfg,
 		orig_master_user0 ? "hooked" : "NOT hooked", orig_cutscene_master_user0 ? "hooked" : "NOT hooked",
 		anim_fr ? "fr x2" : "NOT hooked", c30_alarm ? "x2" : "x1", c30_freeze ? "x2" : "x1", c30_timer ? "x2" : "x1",
 		c30_text2 ? "x2" : "x1",
-		orig_bullettime_check && orig_controller_check_pressed ? "x2" : "x1");
+		orig_bullettime_check && orig_controller_check_pressed ? "x2" : "x1",
+		substep_hooked, N_SUBSTEP, c30_substep ? "" : " (off)");
 }
 
 // After runner_fast_install (katana_late_install): its native Instance_Animate runs twice at 30 by itself; without it
