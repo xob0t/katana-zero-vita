@@ -92,3 +92,7 @@ install a source build, and how the web builder is built.
   [OpenSL ES](https://github.com/frangarcj/opensles) on the Vita.
 - The [VitaSDK](https://vitasdk.org) team, and Team Molecule for HENkaku and Ensō.
 - [Pyodide](https://pyodide.org), Pillow, python-lz4 and pyelftools, which run the web builder.
+
+## License
+
+Licensed under the [GNU General Public License v3.0](LICENSE).
