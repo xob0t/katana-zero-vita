@@ -990,6 +990,8 @@ void katana_prof_report(int frames) {
 	flashlight_native_report(frames);
 	extern void runner_fast_report(int frames);
 	runner_fast_report(frames);
+	extern void gc_idle_report(int frames);
+	gc_idle_report(frames);
 	extern void hazard_native_report(int frames);
 	hazard_native_report(frames);
 	extern void place_native_report(int frames);

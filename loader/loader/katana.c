@@ -758,6 +758,11 @@ void katana_late_install(void) {
 			}
 		}
 	}
+	// Idle GC gate (gc_idle.c, exact): skips idle DoGenerationalGC(-1) calls when no new GC-managed
+	// allocations occurred (g_slotObjects::allocSlot), running on >=64 allocs, room change, or 60-frame cadence.
+	// Always lets explicit collections, in-progress incremental sweeps (g_GCstate != 0), and force-single run.
+	extern void gc_idle_install(void);
+	gc_idle_install();
 	// Runner per-instance fast paths (runner_fast.c, exact): event dispatch through cached CEvents, instance movement
 	// and animation. exp_runnerfast0 / exp_rfdispatch0 / exp_rfmove0 / exp_rfanim0: off.
 	extern void runner_fast_install(void);

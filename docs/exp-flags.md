@@ -5,7 +5,7 @@ hand. `tests/test_exp_flags.py` fails when it is out of date. What each switch d
 [DEVELOPING.md](DEVELOPING.md#feature-map) (every switch must be named there) and the owning file's header
 comment. Kinds are guessed from the name.
 
-320 switches.
+322 switches.
 
 | Switch | Owner | Also read in | Kind |
 |---|---|---|---|
@@ -95,6 +95,8 @@ comment. Kinds are guessed from the name.
 | `exp_fxembers0` | `fx_rate.c` |  | off-switch |
 | `exp_gamecore0` | `main.c` |  | off-switch |
 | `exp_gcalloc` | `gcalloc.c` |  | other |
+| `exp_gcidle0` | `gc_idle.c` |  | off-switch |
+| `exp_gcidleab` | `gc_idle.c` |  | A/B |
 | `exp_glowrest0` | `glow_rest.c` |  | off-switch |
 | `exp_glowverify` | `glow_rest.c` |  | verify |
 | `exp_hangdump` | `hang_watch.c` |  | other |
