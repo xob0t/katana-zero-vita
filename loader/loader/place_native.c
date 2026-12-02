@@ -117,6 +117,7 @@ extern int collision_round_trip, crt_ab, crt_prof, crt_stat, crt_verify;
 int place_verify, place_ab, place_prof;
 static int place_fault, installed, ab_off;
 static int place_block_off, place_block_ab, block_ab_off;
+static int place_slow_off, place_slow_ab, place_slow_fault, slow_ab_off;
 static search_fn orig_search;
 static cb_fn place_cb;
 static collide_fn collision_instance;
@@ -150,6 +151,7 @@ static round_fn runner_lrintf;
 static obj_find_fn object_find;
 static void **run_room;
 static void ***object_hash;
+static const uint8_t *id2inst;
 static void **collision_trees;
 static const uint8_t *managed_objects, *add_all_objects;
 static volatile int *selector_w;
@@ -158,6 +160,7 @@ unsigned pc_native, pc_still, pc_runner, pc_late, pc_empty;
 static unsigned pc_why[6];
 static uint32_t pc_us[2], pc_n[2];
 static unsigned bg_hits, bg_multi_fb, bg_builds, rt_fast_queries, pc_rt_skip;
+static unsigned pc_slow_obj, pc_slow_id, pcv_slow_ok, pcv_slow_bad;
 // Round-trip self-dirty record: when a moved native probe restores self's exact x/y/bbox and marks it dirty,
 // the very next query sees dirty_list containing only this instance with unchanged transform/sprite/bbox.
 // With collisionRoundTrip=1, UpdateTree() would only unlink it, clear flag 8, and skip CollisionUpdate.
@@ -1125,6 +1128,172 @@ static void *verify_steps(void *self, float px, float py, int sel, void *list, v
 	return rb;
 }
 
+static inline int inst_domain(uint32_t f) {
+	return (f & 0x4000000u) ? 2 : (int)((f >> 25) & 1u);
+}
+
+static void *lookup_inst_id(int id) {
+	if (!id2inst)
+		return NULL;
+	void *buckets;
+	uint32_t mask;
+	memcpy(&buckets, id2inst, sizeof(buckets));
+	memcpy(&mask, id2inst + 4, 4);
+	void *entry = *(void **)((char *)buckets + (size_t)((uint32_t)id & mask) * 8u);
+	while (entry) {
+		if (I32(entry, 8) == id)
+			return PTR(entry, 12);
+		entry = PTR(entry, 4);
+	}
+	return NULL;
+}
+
+static inline int cand_uses_skeleton(void *cand) {
+	int mask = I32(cand, 0x14c);
+	if (mask >= 0) {
+		void *sp = sprite_fast(mask);
+		return !sp || I32(sp, 0x8c) == 3;
+	}
+	return U32(cand, 0x70) != 0;
+}
+
+// Check whether any eligible slow-path candidate has a stale bbox (flag 8) or skeleton (for verify isolation).
+static int slow_has_dirty_cand(void *self, int sel, void *object, int sdom) {
+	if (sel >= 100000) {
+		void *cand = lookup_inst_id(sel);
+		if (cand && cand != self && !(U32(cand, 0x7c) & 0x100003u) && inst_domain(U32(cand, 0x7c)) == sdom)
+			return (U32(cand, 0x7c) & 8u) != 0;
+		return 0;
+	}
+	for (void *node = PTR(object, 0x44); node; node = PTR(node, 0)) {
+		void *cand = PTR(node, 8);
+		if (!cand)
+			break;
+		if (cand == self || (U32(cand, 0x7c) & 0x100003u) || inst_domain(U32(cand, 0x7c)) != sdom)
+			continue;
+		if (U32(cand, 0x7c) & 8u)
+			return 1;
+	}
+	return 0;
+}
+
+// Slow-path Command_InstancePlace (0xf65cc0..0xf65f54) natively for `how == 2` (count < tree_depth) and `sel >= 100000`.
+// When still (px == x && py == y): 100% exact including R-tree. When moved: gated on collisionRoundTrip=1 and clean
+// self bbox (avoids temporary probe R-tree remove+reinsert while computing the exact same candidate result).
+static void *slow_steps(void *self, float px, float py, int sel, void *object, void *sp, int still, int verifying) {
+	uint32_t sf0 = U32(self, 0x7c);
+	int sdom = inst_domain(sf0);
+	int moved = !still;
+	float old_x = 0.0f, old_y = 0.0f;
+	uint32_t saved_box[4];
+	if (moved) {
+		old_x = F32(self, 0xb8);
+		old_y = F32(self, 0xbc);
+		memcpy(saved_box, (char *)self + 0xec, 16);
+		F32(self, 0xb8) = px;
+		F32(self, 0xbc) = py;
+		memcpy((char *)self + 0xec, q.probe, 16);
+		U32(self, 0x7c) = (sf0 & ~(8u | 0x200u)) | (I32(sp, 0x8c) == 1 ? 0x200u : 0u);
+	}
+	q.self = self;
+	q.sel = sel;
+	q.self_sprite = sp;
+	q.c = *compat_mode ? 1.0f : 0.0f;
+	q.verify = place_verify;
+	void *hit = NULL;
+	if (sel >= 100000) {
+		void *cand = lookup_inst_id(sel);
+		if (cand && cand != self && !(U32(cand, 0x7c) & 0x100003u) && inst_domain(U32(cand, 0x7c)) == sdom &&
+				!(U32(self, 0x7c) & 0x100001u)) {
+			if (!cand_uses_skeleton(cand)) {
+				if (!moved && (U32(self, 0x7c) & 8u))
+					compute_bbox(self, true);
+				if (U32(cand, 0x7c) & 8u)
+					compute_bbox(cand, true);
+			}
+			if (test_candidate(cand, self, PTR(cand, 0x68)))
+				hit = cand;
+		}
+		if (!verifying)
+			pc_slow_id++;
+	} else {
+		for (void *node = PTR(object, 0x44); node; node = PTR(node, 0)) {
+			void *cand = PTR(node, 8);
+			if (!cand)
+				break;
+			if (cand == self || (U32(cand, 0x7c) & 0x100003u) || inst_domain(U32(cand, 0x7c)) != sdom)
+				continue;
+			if (U32(self, 0x7c) & 0x100001u)
+				break;
+			if (!cand_uses_skeleton(cand)) {
+				if (!moved && (U32(self, 0x7c) & 8u))
+					compute_bbox(self, true);
+				if (U32(cand, 0x7c) & 8u)
+					compute_bbox(cand, true);
+			}
+			if (test_candidate(cand, self, PTR(cand, 0x68))) {
+				hit = cand;
+				break;
+			}
+		}
+		if (!verifying)
+			pc_slow_obj++;
+	}
+	if (moved) {
+		F32(self, 0xb8) = old_x;
+		F32(self, 0xbc) = old_y;
+		memcpy((char *)self + 0xec, saved_box, 16);
+		U32(self, 0x7c) = sf0;
+	}
+	return hit;
+}
+
+static int try_slow_path(void *self, float px, float py, int sel, void *object, void *list, int use_fast, void **out) {
+	if (list || !use_fast || place_slow_off || (slow_ab_off && !place_verify))
+		return 0;
+	if (sel >= 100000 && !id2inst)
+		return 0;
+	void *sp = native_sprite(self);
+	if (!sp)
+		return 0;
+	int still = F32(self, 0xb8) == px && F32(self, 0xbc) == py;
+	if (!still) {
+		if (!collision_round_trip || crt_ab || crt_verify || crt_prof || crt_stat || (U32(self, 0x7c) & 8u))
+			return 0;
+		if (!probe_box(self, sp, px, py, q.probe))
+			return 0;
+	}
+	if (place_verify) {
+		uint32_t sf0 = U32(self, 0x7c);
+		if ((sf0 & 8u) || slow_has_dirty_cand(self, sel, object, inst_domain(sf0))) {
+			pcv_skipped++;
+			force_runner = 1;
+			*out = orig_place(self, px, py, sel, list);
+			force_runner = 0;
+			return 1;
+		}
+		void *ra = slow_steps(self, px, py, sel, object, sp, still, 1);
+		if (place_slow_fault)
+			ra = ra ? NULL : (void *)1;
+		force_runner = 1;
+		void *rb = orig_place(self, px, py, sel, list);
+		force_runner = 0;
+		if (ra == rb) {
+			pcv_slow_ok++;
+		} else {
+			if (pcv_slow_bad < 12)
+				debugPrintf("[PLACENATIVE] verify slow: native %p runner %p (sel %d still %d)\n",
+					ra, rb, sel, still);
+			pcv_slow_bad++;
+			pcv_bad++;
+		}
+		*out = rb;
+		return 1;
+	}
+	*out = slow_steps(self, px, py, sel, object, sp, still, 0);
+	return 1;
+}
+
 static void *place_command_impl(void *self, float px, float py, int sel, void *list, int bool_only) {
 	uint32_t t0 = place_prof ? sceKernelGetProcessTimeLow() : 0;
 	void *r;
@@ -1138,10 +1307,18 @@ static void *place_command_impl(void *self, float px, float py, int sel, void *l
 		pc_runner++;
 		pc_why[3]++;
 		r = orig_place(self, px, py, sel, list);
-	} else if (sel < 0 || sel > 99999) {
+	} else if (sel < 0) {
 		pc_runner++;
 		pc_why[1]++;
 		r = orig_place(self, px, py, sel, list);
+	} else if (sel > 99999) {
+		if (try_slow_path(self, px, py, sel, NULL, list, use_fast, &r)) {
+			native = 1;
+		} else {
+			pc_runner++;
+			pc_why[1]++;
+			r = orig_place(self, px, py, sel, list);
+		}
 	} else {
 		void *object = NULL;
 		int how = use_fast ? fast_should_use(sel, &object) : should_use_fast(sel, &object);
@@ -1158,9 +1335,13 @@ static void *place_command_impl(void *self, float px, float py, int sel, void *l
 			pc_why[2]++;
 			r = orig_place(self, px, py, sel, list);
 		} else if (how != 1) {
-			pc_runner++;
-			pc_why[5]++;
-			r = orig_place(self, px, py, sel, list);
+			if (how == 2 && object && try_slow_path(self, px, py, sel, object, list, use_fast, &r)) {
+				native = 1;
+			} else {
+				pc_runner++;
+				pc_why[5]++;
+				r = orig_place(self, px, py, sel, list);
+			}
 		} else {
 			void *sp = native_sprite(self);
 			if (!sp) {
@@ -1246,23 +1427,26 @@ void place_native_report(int frames) {
 		pn_queries / f, pn_cands / f, pn_rect / f, pn_runner_ci / f, pn_runner_cb / f, pn_other / f,
 		!place_ab ? "-" : ab_off ? "off" : "on");
 	if (cmd_on)
-		debugPrintf("[PLACENATIVE] command: native %.1f/frame (moved %.1f, x/y unchanged %.1f), runner %.1f (room %.1f, "
+		debugPrintf("[PLACENATIVE] command: native %.1f/frame (moved %.1f, x/y unchanged %.1f, slow %.1f id %.1f), runner %.1f (room %.1f, "
 			"selector %.1f, list %.1f, A/B %.1f, caller sprite %.1f, not tree %.1f), runner after step 1 %.1f, no instance "
-			"%.1f | grid %.1f (multi %.1f, builds %u), rtree %.1f, rtskip %.1f | A/B %s | blockAB %s\n",
-			(pc_native + pc_still) / f, pc_native / f, pc_still / f, pc_runner / f, pc_why[0] / f, pc_why[1] / f,
+			"%.1f | grid %.1f (multi %.1f, builds %u), rtree %.1f, rtskip %.1f | A/B %s | blockAB %s | slowAB %s\n",
+			(pc_native + pc_still + pc_slow_obj + pc_slow_id) / f, pc_native / f, pc_still / f, pc_slow_obj / f, pc_slow_id / f,
+			pc_runner / f, pc_why[0] / f, pc_why[1] / f,
 			pc_why[2] / f, pc_why[3] / f, pc_why[4] / f, pc_why[5] / f, pc_late / f, pc_empty / f,
 			bg_hits / f, bg_multi_fb / f, bg_builds, rt_fast_queries / f, pc_rt_skip / f,
 			!place_ab ? "-" : ab_off ? "off" : "on",
-			!place_block_ab ? "-" : block_ab_off ? "off" : "on");
+			!place_block_ab ? "-" : block_ab_off ? "off" : "on",
+			!place_slow_ab ? "-" : slow_ab_off ? "off" : "on");
 	memset(pc_why, 0, sizeof(pc_why));
 	if (place_verify) {
 		debugPrintf("[PLACENATIVE] verify: %u queries (%u mismatches), %u narrow-phase answers (%u mismatches) "
 			"(session)\n", pnv_queries, pnv_bad, pnv_ci, pnv_ci_bad);
 		if (cmd_on)
 			debugPrintf("[PLACENATIVE] verify command: %u queries (%u mismatches: result %u, caller %u, links %u, dirty "
-				"list %u, test list %u, globals %u, R-tree %u of %u, empty %u), %u skipped (session)\n", pcv_queries, pcv_bad,
+				"list %u, test list %u, globals %u, R-tree %u of %u, empty %u), slow %u ok %u mismatch, %u skipped (session)\n",
+				pcv_queries, pcv_bad,
 				pcv_bad_kind[0], pcv_bad_kind[1], pcv_bad_kind[2], pcv_bad_kind[3], pcv_bad_kind[4], pcv_bad_kind[5],
-				pcv_bad_kind[6], pcv_tree, pcv_bad_kind[7], pcv_skipped);
+				pcv_bad_kind[6], pcv_tree, pcv_bad_kind[7], pcv_slow_ok, pcv_slow_bad, pcv_skipped);
 	}
 	if (place_prof) {
 		debugPrintf("[PLACENATIVE] time: Search %.3f ms/frame (%.2f us/query, %.1f queries/frame)\n",
@@ -1272,7 +1456,7 @@ void place_native_report(int frames) {
 			pc_n[0] ? (float)pc_us[0] / pc_n[0] : 0.0f, pc_n[0] / f);
 	}
 	pn_queries = pn_other = pn_cands = pn_rect = pn_runner_ci = pn_runner_cb = 0;
-	pc_native = pc_still = pc_runner = pc_late = pc_empty = 0;
+	pc_native = pc_still = pc_slow_obj = pc_slow_id = pc_runner = pc_late = pc_empty = 0;
 	bg_hits = bg_multi_fb = bg_builds = rt_fast_queries = pc_rt_skip = 0;
 	pc_us[0] = pc_us[1] = pc_n[0] = pc_n[1] = 0;
 	prof_us = prof_n = 0;
@@ -1280,6 +1464,8 @@ void place_native_report(int frames) {
 		ab_off = !ab_off;
 	if (place_block_ab)
 		block_ab_off = !block_ab_off;
+	if (place_slow_ab)
+		slow_ab_off = !slow_ab_off;
 }
 
 #define SYM(name) so_symbol(&yoyoloader_mod, name)
@@ -1340,8 +1526,9 @@ static int command_install(uintptr_t bias) {
 		return 0;
 	cmd_on = 1;
 
-	// Fast selector cache + iterative R-tree search + optional obj_block spatial grid
+	// Fast selector cache + iterative R-tree search + optional obj_block spatial grid + slow-path list/ID scan
 	object_hash = (void ***)SYM("g_ObjectHash");
+	id2inst = (const uint8_t *)SYM("_ZN9CInstance14ms_ID2InstanceE");
 	collision_trees = (void **)SYM("g_collision_trees");
 	managed_objects = (const uint8_t *)SYM("g_enableManagedObjects");
 	add_all_objects = (const uint8_t *)SYM("g_fast_collision_add_all_objects");
@@ -1364,6 +1551,12 @@ static int command_install(uintptr_t bias) {
 		fast_layer_on = 1;
 		place_block_off = exp_flag("placeblock0");
 		place_block_ab = exp_flag("placeblockab");
+		place_slow_off = exp_flag("placeslow0");
+		place_slow_ab = exp_flag("placeslowab");
+		place_slow_fault = exp_flag("placeslowfault");
+		if (U32(bias + 0xf65d68, 0) != 0xe5904044u || U32(bias + 0xf65df0, 0) != 0xe5947008u ||
+				U32(bias + 0xf65e98, 0) != 0xe3001003u)
+			place_slow_off = 1;
 		if (!place_block_off && crt_block_notify_ready && object_find &&
 				cremove == bias + A_COLLISION_REMOVE && chgobj == bias + A_CHANGE_OBJ) {
 			orig_collision_remove = (mark_fn)entry_hook(cremove, (void *)on_collision_remove);
