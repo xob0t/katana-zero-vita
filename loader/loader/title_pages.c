@@ -171,6 +171,8 @@ static int in_vram(void *t) {
 // as seen (from before the pages loaded here, so a page of these that still misses VRAM gets the spill flush)
 static int make_title_resident(size_t *spill_seen) {
 	uint32_t t0 = sceKernelGetProcessTimeLow();
+	extern void virtual_capture_finish_after_swap(void);
+	virtual_capture_finish_after_swap();
 	if (virtual_capture_busy()) {
 		debugPrintf("[TITLEPAGES] a virtual capture is pending; title pages load on use\n");
 		return 0;

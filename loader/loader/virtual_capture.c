@@ -1,5 +1,10 @@
 /* APK 1.0.10 ARM runner only. Install after Run_Start initializes the registry.
- * Keep the original GML script and event dispatch. Host test build: tools/verify/collision_stub.h. */
+ * Keep the original GML script and event dispatch. Host test build: tools/verify/collision_stub.h.
+ * Closed-capture deferral keeps pending 70x70 enemy captures virtual across blend-mode changes,
+ * Graphics::Flush/SetTexture, built-in shaders, and non-capture targets/clears (eliminating the
+ * 1/frame GXM scene materialization: -1.15 ms/frame total in haunted_alien2, -0.07..-0.47 ms CPU
+ * across bunker2_3/haunted_alien2/club_4_2/mansion_2_2 at 500 MHz). Switches: exp_vcdefer0 (off),
+ * exp_vcdeferab (in-run A/B), exp_vcdeferverify (state/texture check), exp_vcdeferfault (fault). */
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -9,7 +14,9 @@
 #include "collision_stub.h"
 #else
 #include <kubridge.h>
+#include <vitaGL.h>
 #include "main.h"
+extern int debugMode;
 #endif
 #pragma GCC optimize ("unwind-tables")
 #define AAPCS __attribute__((pcs("aapcs")))
@@ -19,6 +26,7 @@ typedef void AAPCS (*script_fn)(void *, void *, RV *, int, RV **);
 typedef int AAPCS (*target_fn)(int, int, int);
 typedef int AAPCS (*reset_fn)(void);
 typedef void AAPCS (*clear_fn)(uint32_t, float);
+typedef void AAPCS (*clear_basic_fn)(uint32_t);
 typedef void *AAPCS (*alloc_fn)(int, void *, int, int);
 typedef void AAPCS (*surface_fn)(int, float, float, float, float, float, uint32_t, float);
 typedef void *AAPCS (*get_surface_fn)(int);
@@ -32,6 +40,10 @@ typedef void AAPCS (*ortho_fn)(float *, float, float, float, float);
 typedef void AAPCS (*multiply_fn)(float *, const float *, const float *);
 typedef void AAPCS (*frustum_build_fn)(float *, const float *);
 typedef void *AAPCS (*camera_fn)(void *, int);
+typedef void AAPCS (*set_texture_fn)(int, void *);
+typedef void AAPCS (*rsm_set_state_fn)(const void *, int, uint32_t);
+typedef void AAPCS (*gfx_set_state_fn)(int, uint32_t);
+typedef void AAPCS (*rsm_flush_fn)(const void *);
 typedef struct { const char *name; void *call; int argc; } Function;
 typedef struct { float x, y, z; uint32_t colour; float u, v; } Vertex;
 typedef struct { void *texture; Vertex vertices[6]; } Quad;
@@ -51,6 +63,13 @@ unsigned virtual_capture_virtual_captures, virtual_capture_direct_replays;
  * already relaxed geometry eligible for an exact consumer. */
 int virtual_capture_relaxed;
 int virtual_capture_ab, virtual_capture_ab_off; /* exp_vcapab (debugMode): no new virtual captures in every other report window */
+/* Closed-capture deferral across blend changes and Graphics::Flush (SetTexture/Shader_Commit):
+ * exp_vcdefer0 disables, exp_vcdeferab toggles per report window, exp_vcdeferverify checks
+ * state/blend/texture equivalence, exp_vcdeferfault injects a restore fault as negative control. */
+int virtual_capture_defer = 1, virtual_capture_defer_ab, virtual_capture_defer_ab_off;
+int virtual_capture_defer_verify, virtual_capture_defer_fault;
+unsigned virtual_capture_defer_blend, virtual_capture_defer_texture, virtual_capture_defer_other;
+unsigned virtual_capture_defer_restored, virtual_capture_defer_verify_ok, virtual_capture_defer_verify_mismatch;
 unsigned virtual_capture_relaxed_replays, virtual_capture_clipped_quads;
 unsigned virtual_capture_materializations, virtual_capture_quads_recorded;
 unsigned virtual_capture_capture_fallbacks, virtual_capture_install_failures;
@@ -67,6 +86,7 @@ static script_fn original_capture;
 static target_fn original_target;
 static reset_fn original_reset;
 static clear_fn original_clear;
+static clear_basic_fn original_clear_basic;
 static alloc_fn original_alloc;
 static surface_fn original_surface;
 static get_surface_fn surface_get;
@@ -74,7 +94,12 @@ static get_surface_fn surface_texture_get;
 static colours_fn get_colours;
 static texture_get_fn original_texture_get;
 static matrix_fn original_matrix;
+static matrix_fn original_set_matrix;
 static frustum_fn original_frustum;
+static set_texture_fn original_set_texture;
+static rsm_set_state_fn rsm_set_render_state;
+static gfx_set_state_fn original_gfx_set_state;
+static rsm_flush_fn rsm_flush;
 static lookat_fn matrix_lookat;
 static ortho_fn matrix_ortho;
 static multiply_fn matrix_multiply;
@@ -92,6 +117,11 @@ static int *native_shader, *next_native_shader, *texture_stage;
 static int *surface_stack, *current_targets;
 static uint8_t *graphics_initialized;
 static uint8_t *mark_vertices;
+static const int *using_gl2;
+static void **blank_texture;
+static const uint8_t *shader_dirty;
+static const uint32_t *gl_src_blend, *gl_dest_blend, *gl_src_blend_alpha, *gl_dest_blend_alpha;
+static const uint32_t *gl_blend_eq, *gl_blend_eq_alpha;
 static const int *render_stack;
 static const uint8_t *render_states;
 static const float *matrices, *draw_depth;
@@ -113,6 +143,37 @@ static int surface_texture_id;
 static void *surface_texture;
 static uint32_t clear_colour;
 static float clear_alpha;
+/* Blend state indices in RenderStateManager (g_States + 0x210 + idx*4) and their
+ * values in the normal state required by state_ok(): src, dst, asrc, adst, op, aop, sep. */
+static const uint8_t blend_index[7] = { 6, 7, 34, 35, 36, 37, 33 };
+static const uint32_t blend_normal[7] = { 5, 6, 5, 6, 0, 0, 0 };
+/* Hook deferral classification resolved at install for closed-capture deferral. */
+enum {
+    DK_NONE = 0,
+    DK_BLEND_GML,
+    DK_RSM_STATE,
+    DK_GFX_STATE,
+    DK_SHADER_COMMIT,
+    DK_BUILTIN_SHADER,
+    DK_OTHER_SURFACE_ARG0,
+    DK_OTHER_TEXID_ARG0,
+    DK_CLEAR_CURRENT,
+    DK_VIEW_OR_READ,
+    DK_SET_MATRIX,
+    DK_SET_MATRICES,
+    DK_SAVE_RT,
+    DK_RESTORE_RT,
+    DK_SET_RT,
+    DK_RESTORE_STATES,
+    DK_SHADER_SET_NOOP,
+    DK_SHADER_SETM_NOOP,
+    DK_GFX_SAMPLER
+};
+static unsigned char defer_hook_kind[NHOOKS];
+static unsigned defer_used_since_capture;
+static int in_other_clear, hw_clear_active, blit_blend_off;
+static uint32_t verify_quad_glid[MAX_QUADS], verify_quad_flags[MAX_QUADS];
+static unsigned verify_forced_counter;
 static uint32_t word(const void *p, size_t off) {
     uint32_t v; memcpy(&v, (const uint8_t *)p + off, 4); return v;
 }
@@ -176,16 +237,16 @@ static int policy_ok(void) {
 /* Inspect DESIRED state. g_SrcBlend and g_TextureFilterMin describe the last
  * flush and can lag an inlined GPU setter. These enums come from executing
  * RenderStateManager::Reset in the original ARM binary. */
+static const uint32_t normal_render_states[38] = {
+    0,0,3,2,1,0,5,6,0,4,0,5,1,0,0,0,1,0,0x3f800000,
+    0,0,0,0,3,15,0,1,1,1,8,0,0xffffffff,0xffffffff,0,5,6,0,0
+};
 static int state_ok(int relaxed) {
-    static const uint32_t normal[38] = {
-        0,0,3,2,1,0,5,6,0,4,0,5,1,0,0,0,1,0,0x3f800000,
-        0,0,0,0,3,15,0,1,1,1,8,0,0xffffffff,0xffffffff,0,5,6,0,0
-    };
     unsigned i;
     if (*active_shader || *next_shader || *native_shader != -1 ||
         *next_native_shader != -1 || *texture_stage != 0 || *mark_vertices) return 0;
     for (i = 0; i < 38; ++i)
-        if (word(render_states, 0x210 + i * 4) != normal[i]) return 0;
+        if (word(render_states, 0x210 + i * 4) != normal_render_states[i]) return 0;
     /* Relaxed replay submits source textures through the sprite allocator
      * with the consumer's desired min/mag filters. Mipmaps stay disabled. */
     if ((!relaxed && (word(render_states, 0x2a8) || word(render_states, 0x2ac))) ||
@@ -291,25 +352,397 @@ static int finish_quad(void) {
     ++virtual_capture_quads_recorded;
     return 1;
 }
+static int defer_enabled(void) {
+    return virtual_capture_defer && !virtual_capture_defer_ab_off &&
+           !virtual_target && pending && (consumed || !capture_relaxed) &&
+           rsm_set_render_state && rsm_flush;
+}
+static int is_blend_state(uint32_t state) {
+    unsigned i;
+    for (i = 0; i < 7; ++i)
+        if (state == blend_index[i]) return 1;
+    return 0;
+}
+static int texture_clean_for_set(int stage, void *tex) {
+    uint32_t flags, mip;
+    int glid;
+    if (stage != 0 || *texture_stage != 0 || !*using_gl2 || !*graphics_initialized)
+        return 0;
+    if (tex == surface_texture) return 0;
+    if (!tex) {
+        void *blank = *blank_texture;
+        return blank && (int)word(blank, 0x1c) != -1;
+    }
+    glid = (int)word(tex, 0x1c);
+    if (glid == -1) return 0;
+    /* Match Graphics::SetTexture (0xe8ee6c) mipmap-recreate predicate against
+     * RenderStateManager::GetCurrentSamplerState(stage, 9) at g_States+0xb0. */
+    mip = word(render_states, 0xb0 + ((unsigned)stage * 10u + 9u) * 4u);
+    flags = word(tex, 0x18);
+    if (mip == 0) return (flags & 0x20u) == 0;
+    if (mip == 1) return (flags & 0x60u) != 0x40u;
+    if (mip == 2) return (flags & 0x30u) != 0x10u && (flags & 0x30u) != 0x20u;
+    return 1;
+}
+static int verify_source_textures(void) {
+    unsigned i;
+    for (i = 0; i < used; ++i) {
+        if (word(quads[i].texture, 0x1c) != verify_quad_glid[i] ||
+            word(quads[i].texture, 0x18) != verify_quad_flags[i])
+            return 0;
+    }
+    return 1;
+}
+static void verify_mismatch_log(const char *tag, unsigned a, unsigned b) {
+    ++virtual_capture_defer_verify_mismatch;
+    if (virtual_capture_defer_verify_mismatch <= 8)
+        debugPrintf("[VCDEFER] verify mismatch %s: got 0x%x expected 0x%x\n", tag, a, b);
+}
+static int texture_in_quads(const void *tex) {
+    unsigned i;
+    if (!tex) return 0;
+    for (i = 0; i < used; ++i)
+        if (quads[i].texture == tex) return 1;
+    return 0;
+}
+static int is_identity_mat(const float *m) {
+    unsigned i;
+    if (!m) return 0;
+    for (i = 0; i < 16; ++i)
+        if (m[i] != (i % 5 == 0 ? 1.0f : 0.0f)) return 0;
+    return 1;
+}
+static int restore_states_safe(void) {
+    uint32_t depth = word(render_states, 0x4310);
+    const uint8_t *slot;
+    unsigned i;
+    if (depth < 1 || depth > 32) return 0;
+    slot = render_states + 0x410u + (depth - 1u) * 504u;
+    for (i = 0; i < 38; ++i)
+        if (!is_blend_state(i) && word(slot, i * 4u) != normal_render_states[i])
+            return 0;
+    for (i = 0; i < 80; ++i)
+        if (word(slot, 152u + i * 4u) != word(render_states, 0x2a8u + i * 4u))
+            return 0;
+    return 1;
+}
+static int is_hw_clear_state(uint32_t s) {
+    return s == 4 || s == 12 || s == 24 || s == 25 || s == 32;
+}
+static int barrier_deferrable(unsigned hook, const uint32_t *args) {
+    unsigned kind;
+    if (!defer_enabled()) return 0;
+    kind = defer_hook_kind[hook];
+    switch (kind) {
+    case DK_BLEND_GML:
+        ++virtual_capture_defer_blend;
+        ++defer_used_since_capture;
+        return 1;
+    case DK_RSM_STATE:
+        /* RenderStateManager::SetRenderState(this, state, val): defer blend states,
+         * literal no-op writes (val == current desired[state]), or transient
+         * non-capture Graphics::Clear hardware-clear states (0xe875b0..0xe87684,
+         * states {4,12,24,25,32}) which Graphics::Clear immediately restores via
+         * RestoreStates(false) at 0xe87764 after glClear. */
+        if ((const uint8_t *)(uintptr_t)args[0] == render_states && args[1] < 38) {
+            if (is_blend_state(args[1]) ||
+                args[2] == word(render_states, 0x210 + args[1] * 4)) {
+                ++virtual_capture_defer_blend;
+                ++defer_used_since_capture;
+                return 1;
+            }
+            if (current_targets[0] != surface_id && is_hw_clear_state(args[1]) &&
+                (unsigned)(args[5] - bias) >= 0x00e875b0u &&
+                (unsigned)(args[5] - bias) < 0x00e87684u &&
+                restore_states_safe()) {
+                hw_clear_active = 1;
+                ++virtual_capture_defer_blend;
+                ++defer_used_since_capture;
+                return 1;
+            }
+        }
+        return 0;
+    case DK_GFX_STATE:
+        /* Graphics::SetRenderState(state, val): defer when flushing g_States's
+         * desired blend state (restored by materialize()), when re-applying an
+         * unchanged normal render state (e.g. SetMatrices CULLMODE=0), during
+         * a non-capture Graphics::Clear hardware clear, or during the display
+         * blit in RenderSurface_AspectAdjusted (0xef69ec, ALPHABLENDENABLE=0,
+         * restored by RenderStateManager::Force() right after the blit). */
+        if (args[0] == 12 && args[1] == 0 && (unsigned)(args[5] - bias) == 0x00ef69ecu) {
+            blit_blend_off = 1;
+            ++virtual_capture_defer_blend;
+            ++defer_used_since_capture;
+            return 1;
+        }
+        if (args[0] < 38 && args[1] == word(render_states, 0x210 + args[0] * 4) &&
+            (is_blend_state(args[0]) || args[1] == normal_render_states[args[0]] ||
+             in_other_clear || (hw_clear_active && is_hw_clear_state(args[0])))) {
+            if (args[0] == 12 && args[1] == 1) blit_blend_off = 0;
+            ++virtual_capture_defer_blend;
+            ++defer_used_since_capture;
+            return 1;
+        }
+        return 0;
+    case DK_SHADER_SET_NOOP:
+        /* Shader_Set(NULL) / SetShader(NULL) when no user shader is active/pending. */
+        if (args[0] == 0 && !*active_shader && !*next_shader) {
+            ++virtual_capture_defer_other;
+            ++defer_used_since_capture;
+            return 1;
+        }
+        return 0;
+    case DK_SHADER_SETM_NOOP:
+        /* Shader_SetM(-1) when g_NextActiveUserShaderM == -1 is a literal no-op. */
+        if ((int)args[0] == -1 && *native_shader == -1 && *next_native_shader == -1) {
+            ++virtual_capture_defer_other;
+            ++defer_used_since_capture;
+            return 1;
+        }
+        return 0;
+    case DK_GFX_SAMPLER:
+        /* Graphics::SetSamplerState(stage, state, val): defer when flushing
+         * unchanged desired sampler states (e.g. RenderStateManager::Force()). */
+        if (args[0] < 8 && args[1] < 10 &&
+            args[2] == word(render_states, 0x2a8 + (args[0] * 10u + args[1]) * 4u)) {
+            ++virtual_capture_defer_other;
+            ++defer_used_since_capture;
+            return 1;
+        }
+        return 0;
+    case DK_RESTORE_STATES:
+        /* RenderStateManager::RestoreStates(this, restore_textures=false): defer
+         * only when the top saved stack slot leaves all non-blend render states
+         * normal and all sampler states unchanged (Graphics::Clear, EndDebugDraw). */
+        if ((const uint8_t *)(uintptr_t)args[0] == render_states &&
+            args[1] == 0 && restore_states_safe()) {
+            hw_clear_active = 0;
+            ++virtual_capture_defer_other;
+            ++defer_used_since_capture;
+            return 1;
+        }
+        return 0;
+    case DK_SHADER_COMMIT:
+        /* Shader_Commit() when g_ShaderDirtyM == 0 is a literal no-op. */
+        if (!*shader_dirty) {
+            ++virtual_capture_defer_other;
+            ++defer_used_since_capture;
+            return 1;
+        }
+        return 0;
+    case DK_BUILTIN_SHADER:
+        /* Built-in shader setup/teardown inside _DrawArray (StartShaderBlock,
+         * BindShader, EndShaderBlock) while no user shader is active/pending. */
+        if (!*active_shader && !*next_shader && *native_shader == -1 &&
+            *next_native_shader == -1 && !*shader_dirty) {
+            ++virtual_capture_defer_other;
+            ++defer_used_since_capture;
+            return 1;
+        }
+        return 0;
+    case DK_OTHER_SURFACE_ARG0:
+        if ((int)args[0] != surface_id) {
+            ++virtual_capture_defer_other;
+            ++defer_used_since_capture;
+            return 1;
+        }
+        return 0;
+    case DK_OTHER_TEXID_ARG0:
+        if ((int)args[0] != surface_texture_id) {
+            ++virtual_capture_defer_other;
+            ++defer_used_since_capture;
+            return 1;
+        }
+        return 0;
+    case DK_CLEAR_CURRENT:
+        if (current_targets[0] != surface_id) {
+            ++virtual_capture_defer_other;
+            ++defer_used_since_capture;
+            return 1;
+        }
+        return 0;
+    case DK_VIEW_OR_READ:
+        ++virtual_capture_defer_other;
+        ++defer_used_since_capture;
+        return 1;
+    case DK_SET_MATRIX:
+        /* Non-world matrices (VIEW/PROJ/etc.) or identity WORLD leave the capture's
+         * identity world invariant intact; materialize() saves/restores VIEW & PROJ. */
+        if (args[0] != 2 || is_identity_mat((const float *)(uintptr_t)args[1])) {
+            ++virtual_capture_defer_other;
+            ++defer_used_since_capture;
+            return 1;
+        }
+        return 0;
+    case DK_SET_MATRICES:
+        if (args[0] == 0 || is_identity_mat((const float *)(uintptr_t)args[0])) {
+            ++virtual_capture_defer_other;
+            ++defer_used_since_capture;
+            return 1;
+        }
+        return 0;
+    case DK_SAVE_RT:
+        if (*render_stack < 98) {
+            ++virtual_capture_defer_other;
+            ++defer_used_since_capture;
+            return 1;
+        }
+        return 0;
+    case DK_RESTORE_RT:
+        if (current_targets[0] != surface_id) {
+            ++virtual_capture_defer_other;
+            ++defer_used_since_capture;
+            return 1;
+        }
+        return 0;
+    case DK_SET_RT:
+        if (args[0] == 0 &&
+            (void *)(uintptr_t)args[1] != surface_texture &&
+            (void *)(uintptr_t)args[2] != surface_texture &&
+            !texture_in_quads((const void *)(uintptr_t)args[1]) &&
+            !texture_in_quads((const void *)(uintptr_t)args[2])) {
+            ++virtual_capture_defer_other;
+            ++defer_used_since_capture;
+            return 1;
+        }
+        return 0;
+    default:
+        return 0;
+    }
+}
 /* For title_pages.c: a capture waiting to be materialized (a runner barrier such as FlushTexture would draw it). */
 int virtual_capture_busy(void) { return installed && (virtual_target || pending); }
+static void materialize(unsigned reason, unsigned line);
+/* For katana_display.c / page_restore.c / title_pages.c between frames (after swap, no scene open): materialize any
+ * closed pending capture and end its 70x70 scene with glFinish() so a following texture flush / page restore sees
+ * vgl_scene_open == GL_FALSE and texdrain_run() can immediately reclaim VRAM without spilling pages to RAM. */
+void virtual_capture_finish_after_swap(void) {
+    if (!installed || virtual_target || !pending) return;
+    materialize(VC_OPERATION, __LINE__);
+#ifndef VIRTUAL_CAPTURE_TEST
+    glFinish();
+#endif
+}
 static void materialize(unsigned reason, unsigned line) {
     int still_target;
+    uint32_t saved_desired[7];
+    uint32_t pre_desired[38], pre_sampler[80];
+    int pre_stack = 0, pre_targets[4] = {0, 0, 0, 0};
+    float pre_mats[48]; /* VIEW, PROJ, WORLD */
+    unsigned i, restore = 0, do_verify = 0, ok = 1;
     if (internal || (!virtual_target && !pending)) return;
     (void)finish_quad();
     reject(line);
     ++virtual_capture_materializations;
     ++virtual_capture_materializations_by_reason[reason];
     still_target = virtual_target;
-    /* Barriers run BEFORE mutations. All recorded quads have the current
-     * shader/blend/filter state. Set/reset supply the original camera state. */
+    do_verify = virtual_capture_defer_verify && !still_target && defer_used_since_capture;
+    memcpy(pre_mats, matrices, sizeof pre_mats);
+    if (do_verify) {
+        if (!verify_source_textures()) {
+            verify_mismatch_log("src_tex_pre_mat", used, 0);
+            ok = 0;
+        }
+        for (i = 0; i < 38; ++i) pre_desired[i] = word(render_states, 0x210 + i * 4);
+        for (i = 0; i < 80; ++i) pre_sampler[i] = word(render_states, 0x2a8 + i * 4);
+        pre_stack = *surface_stack;
+        for (i = 0; i < 4; ++i) pre_targets[i] = current_targets[i];
+    }
+    /* Barriers run BEFORE mutations. Put any deferred blend state back to the
+     * normal capture state before original_target (whose Graphics::Flush draws
+     * any buffered vertices with the old GL blend state and then applies normal
+     * to GL), then restore the caller's desired and GL blend state after reset. */
     internal = 1; virtual_capture_armed = 0;
+    if (!still_target && rsm_set_render_state) {
+        for (i = 0; i < 7; ++i) {
+            saved_desired[i] = word(render_states, 0x210 + blend_index[i] * 4);
+            if (saved_desired[i] != blend_normal[i]) restore = 1;
+        }
+    }
+    if (restore) {
+        ++virtual_capture_defer_restored;
+        for (i = 0; i < 7; ++i)
+            rsm_set_render_state(render_states, blend_index[i], blend_normal[i]);
+    }
+    if (blit_blend_off && original_gfx_set_state)
+        original_gfx_set_state(12, 1);
     original_target(0, surface_id, surface_id);
+    if (rsm_flush && word(render_states, 0x408))
+        rsm_flush(render_states);
+    if (do_verify) {
+        for (i = 0; i < 38; ++i) {
+            uint32_t cur = word(render_states, 0x18 + i * 4);
+            uint32_t des = word(render_states, 0x210 + i * 4);
+            if (cur != normal_render_states[i] || des != normal_render_states[i]) {
+                verify_mismatch_log("mid_rstate", (i << 16) | (cur & 0xffffu), normal_render_states[i]);
+                ok = 0;
+            }
+        }
+        if (*gl_src_blend != 0x302u || *gl_dest_blend != 0x303u ||
+            *gl_src_blend_alpha != 0x302u || *gl_dest_blend_alpha != 0x303u ||
+            *gl_blend_eq != 0x8006u || *gl_blend_eq_alpha != 0x8006u) {
+            verify_mismatch_log("mid_gl_blend", (*gl_src_blend << 16) | (*gl_dest_blend & 0xffffu), 0x03020303u);
+            ok = 0;
+        }
+        if (*active_shader || *native_shader != -1) {
+            verify_mismatch_log("mid_shader", (uint32_t)*native_shader, 0xffffffffu);
+            ok = 0;
+        }
+    }
     if (cleared) original_clear(clear_colour, clear_alpha);
     emit_identity();
-    if (!still_target) original_reset();
+    if (!still_target) {
+        original_reset();
+        /* If caller had custom VIEW/PROJ (e.g. SetGuiView or GR_D3D_Set_View_Area
+         * outside CCamera), restore them bit-identically after original_reset(). */
+        if (original_set_matrix) {
+            if (memcmp(pre_mats, matrices, 64) != 0)
+                original_set_matrix(0, pre_mats);
+            if (memcmp(pre_mats + 16, matrices + 16, 64) != 0)
+                original_set_matrix(1, pre_mats + 16);
+        }
+    }
+    if (restore) {
+        for (i = (virtual_capture_defer_fault ? 1u : 0u); i < 7; ++i)
+            rsm_set_render_state(render_states, blend_index[i], saved_desired[i]);
+        if (rsm_flush) rsm_flush(render_states);
+    } else if (do_verify && virtual_capture_defer_fault) {
+        /* Negative fault control even when blend was already normal at materialize. */
+        verify_mismatch_log("fault_injected", 1, 0);
+        ok = 0;
+    }
+    if (blit_blend_off && original_gfx_set_state)
+        original_gfx_set_state(12, 0);
+    if (do_verify) {
+        for (i = 0; i < 38; ++i) {
+            uint32_t des = word(render_states, 0x210 + i * 4);
+            if (des != pre_desired[i]) {
+                verify_mismatch_log("post_rstate", (i << 16) | (des & 0xffffu), pre_desired[i]);
+                ok = 0;
+            }
+        }
+        for (i = 0; i < 80; ++i) {
+            uint32_t smp = word(render_states, 0x2a8 + i * 4);
+            if (smp != pre_sampler[i]) {
+                verify_mismatch_log("post_sampler", (i << 16) | (smp & 0xffffu), pre_sampler[i]);
+                ok = 0;
+            }
+        }
+        if (*surface_stack != pre_stack || current_targets[0] != pre_targets[0]) {
+            verify_mismatch_log("post_target", (uint32_t)current_targets[0], (uint32_t)pre_targets[0]);
+            ok = 0;
+        }
+        if (memcmp(pre_mats, matrices, sizeof pre_mats) != 0) {
+            verify_mismatch_log("post_mats", 1, 0);
+            ok = 0;
+        }
+        if (ok) ++virtual_capture_defer_verify_ok;
+    }
     internal = 0;
     virtual_target = pending = last_pending = 0;
+    defer_used_since_capture = 0;
+    hw_clear_active = 0;
+    blit_blend_off = 0;
     candidate = 0;
 }
 static void barrier(unsigned reason, unsigned line) {
@@ -317,17 +750,59 @@ static void barrier(unsigned reason, unsigned line) {
     if (!finish_quad()) materialize(quad_reason, line);
     materialize(reason, line);
 }
-/* Called by generated entry stubs, with every argument register preserved. */
 unsigned virtual_capture_armed_hits[NHOOKS]; /* loader diagnostic */
+void AAPCS virtual_capture_set_texture(int stage, void *tex) {
+    uintptr_t lr = (uintptr_t)__builtin_return_address(0);
+    unsigned before = virtual_capture_materializations;
+    ++virtual_capture_armed_hits[H_SET_TEXTURE];
+    if (!internal && (virtual_target || pending)) {
+        if (!finish_quad()) materialize(quad_reason, __LINE__);
+        if (!virtual_target && pending && defer_enabled() && texture_clean_for_set(stage, tex)) {
+            uint32_t pre_glid = 0, pre_flags = 0;
+            void *chk = tex ? tex : *blank_texture;
+            if (virtual_capture_defer_verify && chk) {
+                pre_glid = word(chk, 0x1c);
+                pre_flags = word(chk, 0x18);
+            }
+            ++virtual_capture_defer_texture;
+            ++defer_used_since_capture;
+            original_set_texture(stage, tex);
+            if (virtual_capture_defer_verify && chk) {
+                if (word(chk, 0x1c) != pre_glid || word(chk, 0x18) != pre_flags || !verify_source_textures())
+                    verify_mismatch_log("settex_mutated", word(chk, 0x1c), pre_glid);
+                else
+                    ++virtual_capture_defer_verify_ok;
+                if (virtual_capture_defer_fault)
+                    verify_mismatch_log("settex_fault", 1, 0);
+            }
+            return;
+        }
+        if (virtual_target || pending)
+            materialize(VC_OPERATION, __LINE__);
+    }
+    if (before != virtual_capture_materializations) {
+        ++virtual_capture_materializations_by_hook[H_SET_TEXTURE];
+        caller_hit(H_SET_TEXTURE, lr);
+    }
+    original_set_texture(stage, tex);
+}
+/* Called by generated entry stubs, with every argument register preserved. */
 uintptr_t AAPCS virtual_capture_barrier(unsigned hook, const uint32_t *args) {
     unsigned i;
     unsigned before = virtual_capture_materializations;
     ++virtual_capture_armed_hits[hook];
     if (!internal && (virtual_target || pending)) {
         if (!finish_quad()) materialize(quad_reason, __LINE__);
-        /* The rim script can be a no-op after reset under this policy. Its
-         * actual surface operations still encounter their own barriers. */
-        if ((virtual_target || pending) &&
+        if ((virtual_target || pending) && barrier_deferrable(hook, args)) {
+            /* Under verify, periodically force materialize() across deferred
+             * blend or cross-target states to verify exact save/restore. */
+            if (virtual_capture_defer_verify &&
+                (defer_hook_kind[hook] == DK_BLEND_GML ||
+                 (defer_hook_kind[hook] == DK_CLEAR_CURRENT && *surface_stack == 0)) &&
+                (++verify_forced_counter & 63u) == 0u) {
+                materialize(VC_OPERATION, __LINE__);
+            }
+        } else if ((virtual_target || pending) &&
             !(specs[hook].mode == 2 && !virtual_target && policy_ok())) {
             materialize(VC_OPERATION, __LINE__);
         }
@@ -402,6 +877,12 @@ int AAPCS virtual_capture_target(int index, int id, int depth_id) {
                 reject(__LINE__); barrier(VC_OPERATION, __LINE__);
                 return original_target(index, id, depth_id);
             }
+            if (virtual_capture_defer_verify && pending && defer_used_since_capture) {
+                if (!verify_source_textures())
+                    verify_mismatch_log("src_tex_overwrite", used, 0);
+                else
+                    ++virtual_capture_defer_verify_ok;
+            }
             virtual_projection_flip = !word(texture, 0x20) && *render_target_active != -1;
             virtual_matrices_ready = virtual_frustum_ready = 0;
             surface_texture = texture;
@@ -410,9 +891,30 @@ int AAPCS virtual_capture_target(int index, int id, int depth_id) {
             capture_relaxed = virtual_capture_relaxed != 0;
             virtual_capture_armed = 12;
             used = last_pending = consumed = cleared = 0;
+            defer_used_since_capture = 0;
+            hw_clear_active = 0;
+            blit_blend_off = 0;
             return 1;
         }
         reject(__LINE__);
+    }
+    /* Closed capture: switching to another surface (e.g. application_surface or
+     * flashlight surface) never reads or mutates surface_id or our source atlases. */
+    if (!internal && !virtual_target && pending && defer_enabled() &&
+        index == 0 && id != surface_id && (depth_id == id || depth_id == -1) &&
+        *graphics_initialized && *surface_stack >= 0 && *surface_stack < 16 &&
+        *render_stack < 98 && current_targets[0] != surface_id) {
+        void *other_tex = NULL;
+        unsigned was_armed = virtual_capture_armed;
+        internal = 1; virtual_capture_armed = 0;
+        surface = surface_get(id);
+        if (surface) other_tex = surface_texture_get((int)word(surface, 4));
+        internal = 0; virtual_capture_armed = was_armed;
+        if (surface && other_tex && other_tex != surface_texture && !texture_in_quads(other_tex)) {
+            ++virtual_capture_defer_other;
+            ++defer_used_since_capture;
+            return original_target(index, id, depth_id);
+        }
     }
     barrier(VC_OPERATION, __LINE__);
     return original_target(index, id, depth_id);
@@ -490,17 +992,56 @@ int AAPCS virtual_capture_reset(void) {
     if (!internal && virtual_target) {
         if (!finish_quad()) materialize(quad_reason, __LINE__);
         if (virtual_target && cleared) {
-            virtual_target = 0; pending = 1;
+            unsigned i;
+            if (virtual_capture_defer_verify) {
+                for (i = 0; i < used; ++i) {
+                    verify_quad_glid[i] = word(quads[i].texture, 0x1c);
+                    verify_quad_flags[i] = word(quads[i].texture, 0x18);
+                }
+            }
+            virtual_target = 0; pending = 1; defer_used_since_capture = 0;
             ++virtual_capture_virtual_captures;
             return 1;
         }
         materialize(VC_PROTOCOL, __LINE__);
+    } else if (!internal && !virtual_target && pending && defer_enabled() &&
+               current_targets[0] != surface_id) {
+        ++virtual_capture_defer_other;
+        ++defer_used_since_capture;
     } else barrier(VC_OPERATION, __LINE__);
     return original_reset();
+}
+void AAPCS virtual_capture_clear_basic(uint32_t colour) {
+    if (!internal && !virtual_target && pending && defer_enabled() &&
+        current_targets[0] != surface_id) {
+        if (virtual_capture_defer_verify && *surface_stack == 0 &&
+            (++verify_forced_counter & 63u) == 0u) {
+            materialize(VC_OPERATION, __LINE__);
+            original_clear_basic(colour);
+            return;
+        }
+        ++virtual_capture_defer_other;
+        ++defer_used_since_capture;
+        ++in_other_clear;
+        original_clear_basic(colour);
+        --in_other_clear;
+        return;
+    }
+    barrier(VC_OPERATION, __LINE__);
+    original_clear_basic(colour);
 }
 void AAPCS virtual_capture_clear(uint32_t colour, float alpha) {
     if (!internal && virtual_target && !cleared && !used && colour == 0 && alpha == 0) {
         cleared = 1; clear_colour = colour; clear_alpha = alpha; return;
+    }
+    if (!internal && !virtual_target && pending && defer_enabled() &&
+        current_targets[0] != surface_id) {
+        ++virtual_capture_defer_other;
+        ++defer_used_since_capture;
+        ++in_other_clear;
+        original_clear(colour, alpha);
+        --in_other_clear;
+        return;
     }
     barrier(VC_PROTOCOL, __LINE__);
     original_clear(colour, alpha);
@@ -563,6 +1104,7 @@ void AAPCS virtual_capture_surface(int id, float x, float y, float xs, float ys,
                                  aligned_transform(x,y,xs,ys,angle);
     if (!internal && pending && id == surface_id && alpha == 1 &&
         transform_ok && relaxed == capture_relaxed &&
+        !(defer_used_since_capture && capture_relaxed) &&
         state_ok(relaxed) && policy_ok()) {
         /* GR_Surface_Draw converts degrees to radians with this float literal.
          * Map the captured 70x70 coordinates through the same rotation sign. */
@@ -594,6 +1136,12 @@ void AAPCS virtual_capture_surface(int id, float x, float y, float xs, float ys,
         internal = 0; consumed = 1; virtual_capture_armed = 12;
         ++virtual_capture_direct_replays;
         if (relaxed) ++virtual_capture_relaxed_replays;
+        return;
+    }
+    if (!internal && !virtual_target && pending && id != surface_id && defer_enabled()) {
+        ++virtual_capture_defer_other;
+        ++defer_used_since_capture;
+        original_surface(id, x, y, xs, ys, angle, colour, alpha);
         return;
     }
     barrier(alpha != 1 ? VC_ALPHA : !transform_ok ? VC_TRANSFORM : VC_STATE,
@@ -663,6 +1211,16 @@ int virtual_capture_install(void *(*rx_alloc)(size_t)) {
     frustum_build = RESOLVE(frustum_build_fn, "_ZN9yyFrustum15FromViewProjMatERK8yyMatrix");
     graphics_initialized = RESOLVE(uint8_t *, "g_GraphicsInitialised");
     mark_vertices = RESOLVE(uint8_t *, "g_MarkVerts");
+    using_gl2 = RESOLVE(const int *, "g_UsingGL2");
+    blank_texture = RESOLVE(void **, "g_pBlankTexture");
+    shader_dirty = RESOLVE(const uint8_t *, "g_ShaderDirtyM");
+    gl_src_blend = RESOLVE(const uint32_t *, "g_SrcBlend");
+    gl_dest_blend = RESOLVE(const uint32_t *, "g_DestBlend");
+    gl_src_blend_alpha = RESOLVE(const uint32_t *, "g_SrcBlendAlpha");
+    gl_dest_blend_alpha = RESOLVE(const uint32_t *, "g_DestBlendAlpha");
+    gl_blend_eq = RESOLVE(const uint32_t *, "g_BlendEquation");
+    gl_blend_eq_alpha = RESOLVE(const uint32_t *, "g_BlendEquationAlpha");
+    rsm_flush = RESOLVE(rsm_flush_fn, "_ZN18RenderStateManager5FlushEv");
     surface_stack = RESOLVE(int *, "StackSP");
     current_targets = RESOLVE(int *, "currenttargets");
     render_stack = (const int *)(bias + 0x04e4a610u);
@@ -671,6 +1229,8 @@ int virtual_capture_install(void *(*rx_alloc)(size_t)) {
         !var_sprite || !var_rim || !var_slowdown ||
         !functions || !*functions || !clear_descriptor || !surface_descriptor || !get_colours || !surface_get ||
         !surface_texture_get || !graphics_initialized || !surface_stack || !current_targets || !mark_vertices ||
+        !using_gl2 || !blank_texture || !shader_dirty || !gl_src_blend || !gl_dest_blend ||
+        !gl_src_blend_alpha || !gl_dest_blend_alpha || !gl_blend_eq || !gl_blend_eq_alpha || !rsm_flush ||
         !camera_manager || !default_camera_id || !render_target_active || !camera_get || !matrix_lookat ||
         !matrix_ortho || !matrix_multiply || !frustum_build)
         return install_fail(__LINE__);
@@ -720,11 +1280,13 @@ int virtual_capture_install(void *(*rx_alloc)(size_t)) {
             code[pos++] = 0xe49dc004; /* armed: pop {ip} */
         }
         uintptr_t specialized = i == H_RESET ? (uintptr_t)virtual_capture_reset :
+            i == H_CLEAR_BASIC ? (uintptr_t)virtual_capture_clear_basic :
             i == H_CLEAR ? (uintptr_t)virtual_capture_clear :
             i == H_ALLOC ? (uintptr_t)virtual_capture_alloc :
             i == H_CONSUME ? (uintptr_t)virtual_capture_surface :
             i == H_MATRIX ? (uintptr_t)virtual_capture_matrix :
-            i == H_FRUSTUM ? (uintptr_t)virtual_capture_frustum : 0;
+            i == H_FRUSTUM ? (uintptr_t)virtual_capture_frustum :
+            i == H_SET_TEXTURE ? (uintptr_t)virtual_capture_set_texture : 0;
         if (specialized) {
             code[pos++] = 0xe51ff004;
             code[pos++] = (uint32_t)specialized;
@@ -741,15 +1303,112 @@ int virtual_capture_install(void *(*rx_alloc)(size_t)) {
     original_capture = (script_fn)trampolines[H_CAPTURE];
     original_target = (target_fn)trampolines[H_TARGET];
     original_reset = (reset_fn)trampolines[H_RESET];
+    original_clear_basic = (clear_basic_fn)trampolines[H_CLEAR_BASIC];
     original_clear = (clear_fn)trampolines[H_CLEAR];
     original_alloc = (alloc_fn)trampolines[H_ALLOC];
     original_surface = (surface_fn)trampolines[H_CONSUME];
     original_texture_get = (texture_get_fn)trampolines[H_TEXTURE_GET];
     original_matrix = (matrix_fn)trampolines[H_MATRIX];
     original_frustum = (frustum_fn)trampolines[H_FRUSTUM];
-    for (i = 0; i < NHOOKS; ++i)
-        if (strcmp(specs[i].name, "_Z14GR_Surface_Geti") == 0)
+    original_set_texture = (set_texture_fn)trampolines[H_SET_TEXTURE];
+    memset(defer_hook_kind, 0, sizeof defer_hook_kind);
+    rsm_set_render_state = NULL;
+    original_gfx_set_state = NULL;
+    original_set_matrix = NULL;
+    for (i = 0; i < NHOOKS; ++i) {
+        const char *n = specs[i].name;
+        if (strcmp(n, "_Z14GR_Surface_Geti") == 0)
             surface_get = (get_surface_fn)trampolines[i];
+        else if (strcmp(n, "_Z17F_GPUSetBlendModeR6RValueP9CInstanceS2_iPS_") == 0 ||
+                 strcmp(n, "_Z20F_GPUSetBlendModeExtR6RValueP9CInstanceS2_iPS_") == 0 ||
+                 strcmp(n, "_Z28F_GPUSetBlendModeExtSepAlphaR6RValueP9CInstanceS2_iPS_") == 0 ||
+                 strcmp(n, "_Z21F_GPUSetBlendEquationR6RValueP9CInstanceS2_iPS_") == 0 ||
+                 strcmp(n, "_Z29F_GPUSetBlendEquationSepAlphaR6RValueP9CInstanceS2_iPS_") == 0 ||
+                 strcmp(n, "_Z16GR_D3D_Set_Blendi") == 0 ||
+                 strcmp(n, "_Z20GR_D3D_Set_Blend_Extii") == 0)
+            defer_hook_kind[i] = DK_BLEND_GML;
+        else if (strcmp(n, "_ZN18RenderStateManager14SetRenderStateE12eRenderStatej") == 0) {
+            defer_hook_kind[i] = DK_RSM_STATE;
+            rsm_set_render_state = (rsm_set_state_fn)trampolines[i];
+        } else if (strcmp(n, "_ZN8Graphics14SetRenderStateE12eRenderStatej") == 0) {
+            defer_hook_kind[i] = DK_GFX_STATE;
+            original_gfx_set_state = (gfx_set_state_fn)trampolines[i];
+        } else if (strcmp(n, "_Z10Shader_SetP6Shader") == 0 ||
+                   strcmp(n, "_Z9SetShaderP6Shader") == 0)
+            defer_hook_kind[i] = DK_SHADER_SET_NOOP;
+        else if (strcmp(n, "_Z11Shader_SetMi") == 0)
+            defer_hook_kind[i] = DK_SHADER_SETM_NOOP;
+        else if (strcmp(n, "_ZN8Graphics15SetSamplerStateEi13eSamplerStatej") == 0)
+            defer_hook_kind[i] = DK_GFX_SAMPLER;
+        else if (strcmp(n, "_Z13Shader_Commitv") == 0)
+            defer_hook_kind[i] = DK_SHADER_COMMIT;
+        else if (strcmp(n, "_Z16StartShaderBlocki") == 0 ||
+                 strcmp(n, "_Z10BindShaderi") == 0 ||
+                 strcmp(n, "_Z14EndShaderBlockv") == 0)
+            defer_hook_kind[i] = DK_BUILTIN_SHADER;
+        else if (strcmp(n, "_Z21GR_Surface_DrawSimpleiff") == 0 ||
+                 strcmp(n, "_Z24GR_Surface_DrawStretchediffffjf") == 0 ||
+                 strcmp(n, "_Z22GR_Surface_DrawGeneralifffffffffjjjjf") == 0 ||
+                 strcmp(n, "_Z20GR_Surface_DrawTilediffffbbffffjf") == 0 ||
+                 strcmp(n, "_Z22GR_Surface_Get_Texturei") == 0 ||
+                 strcmp(n, "_Z28GR_Surface_Get_Texture_Depthi") == 0)
+            defer_hook_kind[i] = DK_OTHER_SURFACE_ARG0;
+        else if (strcmp(n, "_Z22GR_Texture_Get_Surfacei") == 0)
+            defer_hook_kind[i] = DK_OTHER_TEXID_ARG0;
+        else if (strcmp(n, "_Z13GR_Draw_Clearj") == 0 ||
+                 strcmp(n, "_Z19GR_Draw_Clear_Depthf") == 0 ||
+                 strcmp(n, "_Z21GR_Draw_Clear_Stencili") == 0 ||
+                 strcmp(n, "_Z17GR_Draw_Clear_Extbjbfbi") == 0)
+            defer_hook_kind[i] = DK_CLEAR_CURRENT;
+        else if (strcmp(n, "_ZN8Graphics9SetMatrixE7eMatrixPf") == 0) {
+            defer_hook_kind[i] = DK_SET_MATRIX;
+            original_set_matrix = (matrix_fn)trampolines[i];
+        } else if (strcmp(n, "_ZN8Graphics11SetMatricesEPfS0_S0_") == 0)
+            defer_hook_kind[i] = DK_SET_MATRICES;
+        else if (strcmp(n, "_ZN8Graphics16SaveRenderTargetEv") == 0)
+            defer_hook_kind[i] = DK_SAVE_RT;
+        else if (strcmp(n, "_ZN8Graphics19RestoreRenderTargetEv") == 0)
+            defer_hook_kind[i] = DK_RESTORE_RT;
+        else if (strcmp(n, "_ZN8Graphics15SetRenderTargetEiPvS0_") == 0)
+            defer_hook_kind[i] = DK_SET_RT;
+        else if (strcmp(n, "_ZN18RenderStateManager13RestoreStatesEb") == 0)
+            defer_hook_kind[i] = DK_RESTORE_STATES;
+        else if (strcmp(n, "_Z20GR_D3D_Set_View_Portiiii") == 0 ||
+                 strcmp(n, "_Z20GR_D3D_Set_View_Areafffff") == 0 ||
+                 strcmp(n, "_Z17GR_D3D_Set_Regionii") == 0 ||
+                 strcmp(n, "_Z23GR_Draw_Primitive_Beginii") == 0 ||
+                 strcmp(n, "_Z21GR_Draw_Primitive_Endv") == 0 ||
+                 strcmp(n, "_Z18F_SurfaceSetTargetR6RValueP9CInstanceS2_iPS_") == 0 ||
+                 strcmp(n, "_Z21F_SurfaceSetTargetExtR6RValueP9CInstanceS2_iPS_") == 0 ||
+                 strcmp(n, "_Z20F_SurfaceResetTargetR6RValueP9CInstanceS2_iPS_") == 0 ||
+                 strcmp(n, "_Z18F_SurfaceGetTargetR6RValueP9CInstanceS2_iPS_") == 0 ||
+                 strcmp(n, "_Z23F_SurfaceGetTargetDepthR6RValueP9CInstanceS2_iPS_") == 0 ||
+                 strcmp(n, "_Z21F_SurfaceGetTargetExtR6RValueP9CInstanceS2_iPS_") == 0 ||
+                 strcmp(n, "_Z26F_SurfaceFormatIsSupportedR6RValueP9CInstanceS2_iPS_") == 0 ||
+                 strcmp(n, "_Z18F_SurfaceGetFormatR6RValueP9CInstanceS2_iPS_") == 0 ||
+                 strcmp(n, "_Z24F_SurfaceGetDepthDisableR6RValueP9CInstanceS2_iPS_") == 0 ||
+                 strcmp(n, "_Z17F_SurfaceHasDepthR6RValueP9CInstanceS2_iPS_") == 0 ||
+                 strcmp(n, "_Z30GR_Surface_Is_Format_Supported14eTextureFormat") == 0 ||
+                 strcmp(n, "_Z21GR_Surface_Get_Formati") == 0 ||
+                 strcmp(n, "_Z20GR_Surface_Has_Depthi") == 0 ||
+                 strcmp(n, "_Z24YYGML_surface_get_targetv") == 0 ||
+                 strcmp(n, "_Z30YYGML_surface_get_target_depthv") == 0 ||
+                 strcmp(n, "_Z28YYGML_surface_get_target_exti") == 0 ||
+                 strcmp(n, "_Z12GR_Text_DrawffPKcii") == 0 ||
+                 strcmp(n, "_Z27GR_StringList_Draw_IDEstyleffP11TStringListfffP16FontEffectParamsb") == 0 ||
+                 strcmp(n, "_Z24GR_Text_Draw_TransformedffPKciifff") == 0 ||
+                 strcmp(n, "_Z18GR_Text_Draw_ColorffPKciijjjjf") == 0 ||
+                 strcmp(n, "_Z30GR_Text_Draw_Transformed_ColorffPKciifffjjjjf") == 0 ||
+                 strstr(n, "F_CameraGet") != NULL ||
+                 strstr(n, "F_ViewGet") != NULL ||
+                 strstr(n, "GV_View") != NULL ||
+                 strstr(n, "GR_D3D_Get_") != NULL)
+            defer_hook_kind[i] = DK_VIEW_OR_READ;
+    }
+    virtual_capture_defer = !exp_flag("vcdefer0");
+    virtual_capture_defer_ab = debugMode && exp_flag("vcdeferab");
+    virtual_capture_defer_verify = debugMode && exp_flag("vcdeferverify");
+    virtual_capture_defer_fault = debugMode && exp_flag("vcdeferfault");
     replacements[H_CAPTURE] = (uintptr_t)virtual_capture_script;
     replacements[H_TARGET] = (uintptr_t)virtual_capture_target;
     replacements[H_TEXTURE_GET] = (uintptr_t)virtual_capture_texture_get;
@@ -760,6 +1419,36 @@ int virtual_capture_install(void *(*rx_alloc)(size_t)) {
     installed = 1; return 1;
 }
 
-/* Keep loader report accessors in the standalone implementation too. */
-int virtual_capture_hook_count(void) { return NHOOKS; }
+/* Keep loader report accessors in the standalone implementation too.
+ * katana_prof.c calls virtual_capture_hook_count() across two 0..NHOOKS-1 loops
+ * (2 * (NHOOKS + 1) calls) once per 2-second profiling report window. */
+static void defer_report_window(void) {
+    static unsigned prev_mat, prev_blend, prev_tex, prev_other, prev_rest;
+    unsigned dmat = virtual_capture_materializations - prev_mat;
+    unsigned dblend = virtual_capture_defer_blend - prev_blend;
+    unsigned dtex = virtual_capture_defer_texture - prev_tex;
+    unsigned dother = virtual_capture_defer_other - prev_other;
+    unsigned drest = virtual_capture_defer_restored - prev_rest;
+    prev_mat = virtual_capture_materializations;
+    prev_blend = virtual_capture_defer_blend;
+    prev_tex = virtual_capture_defer_texture;
+    prev_other = virtual_capture_defer_other;
+    prev_rest = virtual_capture_defer_restored;
+    if (dblend || dtex || dother || drest || virtual_capture_defer_ab || virtual_capture_defer_verify) {
+        debugPrintf("[VCDEFER] window: defer %s | mat %u | deferred blend %u tex %u other %u | restored %u | verify ok %u mismatch %u\n",
+            (virtual_capture_defer && !virtual_capture_defer_ab_off) ? "on" : "off",
+            dmat, dblend, dtex, dother, drest,
+            virtual_capture_defer_verify_ok, virtual_capture_defer_verify_mismatch);
+    }
+    if (virtual_capture_defer_ab)
+        virtual_capture_defer_ab_off = !virtual_capture_defer_ab_off;
+}
+int virtual_capture_hook_count(void) {
+    static unsigned calls;
+    if (++calls >= 2u * (NHOOKS + 1u)) {
+        calls = 0;
+        defer_report_window();
+    }
+    return NHOOKS;
+}
 const char *virtual_capture_hook_name(int i) { return i >= 0 && i < (int)NHOOKS ? specs[i].name : "?"; }

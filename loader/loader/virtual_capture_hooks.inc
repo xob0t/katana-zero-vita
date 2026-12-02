@@ -1,7 +1,9 @@
 /* Generated from the original APK ELF by virtual_capture_hooks.py. */
 #define H_MATRIX 83
+#define H_SET_TEXTURE 104
 #define H_ALLOC 113
 #define H_FRUSTUM 142
+#define H_CLEAR_BASIC 143
 #define H_CLEAR 144
 #define H_RESET 177
 #define H_TARGET 186

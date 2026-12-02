@@ -379,6 +379,8 @@ static void after_swap(uint32_t swap_us, uint32_t work_us) {
 		hang_set_stage(HANG_STAGE_TEXFLUSH);
 		extern void page_restore_before_flush(void);
 		page_restore_before_flush(); // the requested pages it evicts are loaded back after the next frame
+		extern void virtual_capture_finish_after_swap(void);
+		virtual_capture_finish_after_swap(); // finish any deferred capture before FlushTexture so texdrain sees no open scene
 		texture_flush(&result, NULL, NULL, 0, NULL);
 		// Free the flushed pages now: otherwise vitaGL releases them a few frames later and the reloads,
 		// still not fitting, land in RAM again. Only with no scene open: the flush call itself can open one
