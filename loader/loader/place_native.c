@@ -1158,11 +1158,11 @@ static inline int cand_uses_skeleton(void *cand) {
 }
 
 // Check whether any eligible slow-path candidate has a stale bbox (flag 8) or skeleton (for verify isolation).
-static int slow_has_dirty_cand(void *self, int sel, void *object, int sdom) {
+static int slow_has_unsafe_cand(void *self, int sel, void *object, int sdom) {
 	if (sel >= 100000) {
 		void *cand = lookup_inst_id(sel);
 		if (cand && cand != self && !(U32(cand, 0x7c) & 0x100003u) && inst_domain(U32(cand, 0x7c)) == sdom)
-			return (U32(cand, 0x7c) & 8u) != 0;
+			return (U32(cand, 0x7c) & 8u) != 0 || cand_uses_skeleton(cand) || U32(cand, 0x74) != 0;
 		return 0;
 	}
 	for (void *node = PTR(object, 0x44); node; node = PTR(node, 0)) {
@@ -1171,30 +1171,17 @@ static int slow_has_dirty_cand(void *self, int sel, void *object, int sdom) {
 			break;
 		if (cand == self || (U32(cand, 0x7c) & 0x100003u) || inst_domain(U32(cand, 0x7c)) != sdom)
 			continue;
-		if (U32(cand, 0x7c) & 8u)
+		if ((U32(cand, 0x7c) & 8u) || cand_uses_skeleton(cand) || U32(cand, 0x74) != 0)
 			return 1;
 	}
 	return 0;
 }
 
-// Slow-path Command_InstancePlace (0xf65cc0..0xf65f54) natively for `how == 2` (count < tree_depth) and `sel >= 100000`.
-// When still (px == x && py == y): 100% exact including R-tree. When moved: gated on collisionRoundTrip=1 and clean
-// self bbox (avoids temporary probe R-tree remove+reinsert while computing the exact same candidate result).
-static void *slow_steps(void *self, float px, float py, int sel, void *object, void *sp, int still, int verifying) {
+// Slow-path Command_InstancePlace (0xf65cc0..0xf65f54) natively for `how == 2` (count < tree_depth) and `sel >= 100000`
+// when still (px == x && py == y): 100% exact including R-tree, dirty list, and test list under both CRT=0 and CRT=1.
+static void *slow_steps(void *self, int sel, void *object, void *sp, int verifying) {
 	uint32_t sf0 = U32(self, 0x7c);
 	int sdom = inst_domain(sf0);
-	int moved = !still;
-	float old_x = 0.0f, old_y = 0.0f;
-	uint32_t saved_box[4];
-	if (moved) {
-		old_x = F32(self, 0xb8);
-		old_y = F32(self, 0xbc);
-		memcpy(saved_box, (char *)self + 0xec, 16);
-		F32(self, 0xb8) = px;
-		F32(self, 0xbc) = py;
-		memcpy((char *)self + 0xec, q.probe, 16);
-		U32(self, 0x7c) = (sf0 & ~(8u | 0x200u)) | (I32(sp, 0x8c) == 1 ? 0x200u : 0u);
-	}
 	q.self = self;
 	q.sel = sel;
 	q.self_sprite = sp;
@@ -1206,7 +1193,7 @@ static void *slow_steps(void *self, float px, float py, int sel, void *object, v
 		if (cand && cand != self && !(U32(cand, 0x7c) & 0x100003u) && inst_domain(U32(cand, 0x7c)) == sdom &&
 				!(U32(self, 0x7c) & 0x100001u)) {
 			if (!cand_uses_skeleton(cand)) {
-				if (!moved && (U32(self, 0x7c) & 8u))
+				if (U32(self, 0x7c) & 8u)
 					compute_bbox(self, true);
 				if (U32(cand, 0x7c) & 8u)
 					compute_bbox(cand, true);
@@ -1226,7 +1213,7 @@ static void *slow_steps(void *self, float px, float py, int sel, void *object, v
 			if (U32(self, 0x7c) & 0x100001u)
 				break;
 			if (!cand_uses_skeleton(cand)) {
-				if (!moved && (U32(self, 0x7c) & 8u))
+				if (U32(self, 0x7c) & 8u)
 					compute_bbox(self, true);
 				if (U32(cand, 0x7c) & 8u)
 					compute_bbox(cand, true);
@@ -1239,12 +1226,6 @@ static void *slow_steps(void *self, float px, float py, int sel, void *object, v
 		if (!verifying)
 			pc_slow_obj++;
 	}
-	if (moved) {
-		F32(self, 0xb8) = old_x;
-		F32(self, 0xbc) = old_y;
-		memcpy((char *)self + 0xec, saved_box, 16);
-		U32(self, 0x7c) = sf0;
-	}
 	return hit;
 }
 
@@ -1253,44 +1234,49 @@ static int try_slow_path(void *self, float px, float py, int sel, void *object, 
 		return 0;
 	if (sel >= 100000 && !id2inst)
 		return 0;
+	if (F32(self, 0xb8) != px || F32(self, 0xbc) != py)
+		return 0;
 	void *sp = native_sprite(self);
 	if (!sp)
 		return 0;
-	int still = F32(self, 0xb8) == px && F32(self, 0xbc) == py;
-	if (!still) {
-		if (!collision_round_trip || crt_ab || crt_verify || crt_prof || crt_stat || (U32(self, 0x7c) & 8u))
-			return 0;
-		if (!probe_box(self, sp, px, py, q.probe))
-			return 0;
-	}
 	if (place_verify) {
 		uint32_t sf0 = U32(self, 0x7c);
-		if ((sf0 & 8u) || slow_has_dirty_cand(self, sel, object, inst_domain(sf0))) {
+		int dirty_empty0 = dirty_list[0] == (uint32_t)(uintptr_t)dirty_list;
+		if (!dirty_empty0 || (sf0 & 8u) || slow_has_unsafe_cand(self, sel, object, inst_domain(sf0))) {
 			pcv_skipped++;
 			force_runner = 1;
 			*out = orig_place(self, px, py, sel, list);
 			force_runner = 0;
 			return 1;
 		}
-		void *ra = slow_steps(self, px, py, sel, object, sp, still, 1);
+		void *ra = slow_steps(self, sel, object, sp, 1);
+		uint32_t sf_a = U32(self, 0x7c), sx_a = U32(self, 0xb8), sy_a = U32(self, 0xbc);
+		uint32_t box_a[4];
+		memcpy(box_a, (char *)self + 0xec, 16);
+		int dirty_empty_a = dirty_list[0] == (uint32_t)(uintptr_t)dirty_list;
 		if (place_slow_fault)
 			ra = ra ? NULL : (void *)1;
 		force_runner = 1;
 		void *rb = orig_place(self, px, py, sel, list);
 		force_runner = 0;
-		if (ra == rb) {
+		uint32_t sf_b = U32(self, 0x7c), sx_b = U32(self, 0xb8), sy_b = U32(self, 0xbc);
+		uint32_t box_b[4];
+		memcpy(box_b, (char *)self + 0xec, 16);
+		int dirty_empty_b = dirty_list[0] == (uint32_t)(uintptr_t)dirty_list;
+		if (ra == rb && sf_a == sf_b && sx_a == sx_b && sy_a == sy_b &&
+				memcmp(box_a, box_b, 16) == 0 && dirty_empty_a == dirty_empty_b) {
 			pcv_slow_ok++;
 		} else {
 			if (pcv_slow_bad < 12)
-				debugPrintf("[PLACENATIVE] verify slow: native %p runner %p (sel %d still %d)\n",
-					ra, rb, sel, still);
+				debugPrintf("[PLACENATIVE] verify slow: native %p runner %p (sel %d flags %08x/%08x dirty %d/%d)\n",
+					ra, rb, sel, sf_a, sf_b, dirty_empty_a, dirty_empty_b);
 			pcv_slow_bad++;
 			pcv_bad++;
 		}
 		*out = rb;
 		return 1;
 	}
-	*out = slow_steps(self, px, py, sel, object, sp, still, 0);
+	*out = slow_steps(self, sel, object, sp, 0);
 	return 1;
 }
 

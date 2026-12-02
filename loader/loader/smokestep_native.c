@@ -123,6 +123,7 @@ static const int32_t *fn_pm_desc, *fn_ip_desc, *fn_ma_desc;
 static RunnerFunc **g_functions;
 static RunnerFunc **g_cur_function;
 static void **g_global_obj;
+static void **g_object_hash;
 static uintptr_t std_get_fn, std_ref_fn;
 static const double *g_epsilon;
 static const uint8_t *g_profile_mode;
@@ -130,6 +131,7 @@ static const uint8_t *g_managed_objects;
 static uint32_t *g_dirty_list, *g_test_list;
 
 static int obj_enemy_id = -1, obj_player_id = -1, obj_slash_id = -1;
+static void *obj_player_ptr;
 static int installed;
 static int ss_verify, ss_fault, ss_ab, ss_prof, ab_off;
 
@@ -368,6 +370,8 @@ static int prepare_actor_contact(void *self, void *hit, int is_enemy, int verify
 			return 0;
 	}
 	RV *existing_obj = peek_inst_var(self, var_obj_desc);
+	if (verifying && !existing_obj)
+		return 0; // verify skips first-contact ticks that would insert a new self.obj hash key
 	if (existing_obj && ((0x46u & (1u << (existing_obj->kind & 0x1fu))) != 0u))
 		return 0;
 	out->hit = hit;
@@ -376,6 +380,24 @@ static int prepare_actor_contact(void *self, void *hit, int is_enemy, int verify
 	out->fat = fat;
 	out->wt = wt;
 	out->is_enemy = is_enemy;
+	return 1;
+}
+
+static int players_ready_for_contact(void *self, int verifying) {
+	if (!obj_player_ptr)
+		return 0;
+	// Verify every active obj_player instance passes prepare_actor_contact (read-only, zero collision side effects)
+	// so we never mutate an enemy hit and then fail a subsequent player contact on the same tick.
+	for (void *node = rd_ptr(obj_player_ptr, 0x44); node; node = rd_ptr(node, 0)) {
+		void *inst = rd_ptr(node, 8);
+		if (!inst)
+			break;
+		if (rd_u32(inst, 0x7c) & 0x100003u)
+			continue;
+		ActorContact tmp;
+		if (!prepare_actor_contact(self, inst, 0, verifying, &tmp))
+			return 0;
+	}
 	return 1;
 }
 
@@ -494,22 +516,34 @@ static int run_native(void *self, void *other, RV **v, double fr, int verifying)
 		if (bool_val(v[V_IN_SCREEN])) {
 			float fx = rd_f32(self, 0xb8), fy = rd_f32(self, 0xbc);
 			if (can_direct_place()) {
+				// Preserve exact runner order: enemy query -> enemy mutations (SetHspeed/SetVspeed may mark
+				// self dirty) -> player query -> player mutations -> slash query.
 				void *ehit = place_native_query(self, fx, fy, obj_enemy_id, 0);
-				void *phit = place_native_query(self, fx, fy, obj_player_id, 0);
-				ActorContact ec, pc;
-				if ((ehit && !prepare_actor_contact(self, ehit, 1, verifying, &ec)) ||
-						(phit && !prepare_actor_contact(self, phit, 0, verifying, &pc))) {
-					*v[V_DIR] = sv_dir; *v[V_DRAW_LAYER] = sv_dl;
-					*v[V_OFFSET] = sv_off; *v[V_VSP] = sv_vsp;
-					*v[V_HOFFSET] = sv_hoff; *v[V_HSP] = sv_hsp;
-					if (!verifying) st_contact_fb++;
-					return 0;
-				}
 				if (ehit) {
+					ActorContact ec;
+					if (!prepare_actor_contact(self, ehit, 1, verifying, &ec) ||
+							!players_ready_for_contact(self, verifying)) {
+						*v[V_DIR] = sv_dir; *v[V_DRAW_LAYER] = sv_dl;
+						*v[V_OFFSET] = sv_off; *v[V_VSP] = sv_vsp;
+						*v[V_HOFFSET] = sv_hoff; *v[V_HSP] = sv_hsp;
+						if (!verifying) st_contact_fb++;
+						return 0;
+					}
 					commit_actor_contact(self, v, &ec, eps);
 					if (!verifying) st_actor_hit++;
 				}
+				void *phit = place_native_query(self, fx, fy, obj_player_id, 0);
 				if (phit) {
+					ActorContact pc;
+					if (!prepare_actor_contact(self, phit, 0, verifying, &pc)) {
+						// Unreachable when ehit != NULL: players_ready_for_contact checked all active players
+						// and commit_actor_contact already wrote non-owning kind 15 to self.obj.
+						*v[V_DIR] = sv_dir; *v[V_DRAW_LAYER] = sv_dl;
+						*v[V_OFFSET] = sv_off; *v[V_VSP] = sv_vsp;
+						*v[V_HOFFSET] = sv_hoff; *v[V_HSP] = sv_hsp;
+						if (!verifying) st_contact_fb++;
+						return 0;
+					}
 					commit_actor_contact(self, v, &pc, eps);
 					if (verifying) v_actor_ok++;
 					else st_actor_hit++;
@@ -621,7 +655,7 @@ typedef struct {
 	RV vars[NVARS];
 	RV a_float, a_max, a_loop, v_obj;
 	int has_af, has_am, has_al, has_obj;
-	uint32_t flags, spr, x, y, dir, spd, hspd, vspd;
+	uint32_t flags, spr, img_idx, img_spd, fld_184, x, y, dir, spd, hspd, vspd;
 	uint32_t bbox[4], links[6];
 } CloudSnap;
 
@@ -644,6 +678,9 @@ static void take_snap(void *self, CloudSnap *s) {
 	s->has_obj = ob != NULL; if (ob) s->v_obj = *ob;
 	s->flags = rd_u32(self, 0x7c);
 	s->spr = rd_u32(self, 0x88);
+	s->img_idx = rd_u32(self, 0x98);
+	s->img_spd = rd_u32(self, 0x9c);
+	s->fld_184 = rd_u32(self, 0x184);
 	s->x = rd_u32(self, 0xb8);
 	s->y = rd_u32(self, 0xbc);
 	s->dir = rd_u32(self, 0xd0);
@@ -666,18 +703,12 @@ static void restore_snap(void *self, const CloudSnap *s) {
 	if (s->has_af) { RV *af = peek_inst_var(self, var_anim_float_desc); if (af) *af = s->a_float; }
 	if (s->has_am) { RV *am = peek_inst_var(self, var_anim_max_desc); if (am) *am = s->a_max; }
 	if (s->has_al) { RV *al = peek_inst_var(self, var_anim_loop_desc); if (al) *al = s->a_loop; }
-	RV *ob = peek_inst_var(self, var_obj_desc);
-	if (ob) {
-		if (s->has_obj) {
-			*ob = s->v_obj;
-		} else {
-			ob->v.d = 0.0;
-			ob->flags = 0;
-			ob->kind = 5u;
-		}
-	}
+	if (s->has_obj) { RV *ob = peek_inst_var(self, var_obj_desc); if (ob) *ob = s->v_obj; }
 	memcpy((uint8_t *)self + 0x7c, &s->flags, 4);
 	memcpy((uint8_t *)self + 0x88, &s->spr, 4);
+	memcpy((uint8_t *)self + 0x98, &s->img_idx, 4);
+	memcpy((uint8_t *)self + 0x9c, &s->img_spd, 4);
+	memcpy((uint8_t *)self + 0x184, &s->fld_184, 4);
 	memcpy((uint8_t *)self + 0xb8, &s->x, 4);
 	memcpy((uint8_t *)self + 0xbc, &s->y, 4);
 	memcpy((uint8_t *)self + 0xd0, &s->dir, 4);
@@ -686,6 +717,30 @@ static void restore_snap(void *self, const CloudSnap *s) {
 	memcpy((uint8_t *)self + 0xe8, &s->vspd, 4);
 	memcpy((uint8_t *)self + 0xec, s->bbox, 16);
 	memcpy((uint8_t *)self + 0x15c, s->links, 24);
+}
+
+enum { SS_MAXL = 2048 };
+static void *ss_t0[SS_MAXL], *ss_ta[SS_MAXL], *ss_tb[SS_MAXL];
+static void *ss_da[SS_MAXL], *ss_db[SS_MAXL];
+static uint32_t ss_tw[SS_MAXL][3];
+
+static int ss_walk_list(uint32_t *sentinel, void **out) {
+	int n = 0;
+	for (uint32_t *p = (uint32_t *)sentinel[0]; p != sentinel; p = (uint32_t *)p[0]) {
+		if (!p || n == SS_MAXL)
+			return -1;
+		out[n++] = p;
+	}
+	return n;
+}
+
+static void ss_reset_list(uint32_t *sentinel, void **nodes, int n) {
+	for (int i = 0; i < n; i++) {
+		uint32_t *p = (uint32_t *)nodes[i];
+		p[0] = p[1] = (uint32_t)(uintptr_t)p;
+		p[2] = 0;
+	}
+	sentinel[0] = sentinel[1] = (uint32_t)(uintptr_t)sentinel;
 }
 
 static void ABI smokestep_hook(void *self, void *other) {
@@ -706,10 +761,9 @@ static void ABI smokestep_hook(void *self, void *other) {
 		int st_id = asset_id(v[V_STATE], &ok_s);
 		int spr_id = rd_i32(self, 0x88);
 		int dirty_empty = g_dirty_list[0] == (uint32_t)(uintptr_t)g_dirty_list;
-		int test_empty = g_test_list[0] == (uint32_t)(uintptr_t)g_test_list;
-		int approaching = !bool_val(v[V_IN_PLACE]);
-		// Skip verify on destructive, RNG (choose), or pre-dirty ticks so original runs from identical state
-		if (!dirty_empty || (approaching && !test_empty) || (rd_u32(self, 0x7c) & 8u) ||
+		// Require empty dirty list and snapshot the full test list (like place_native.c) so rollback restores
+		// every node cleanly without corrupting neighbors; skip destructive or RNG (choose) ticks.
+		if (!dirty_empty || (rd_u32(self, 0x7c) & 8u) ||
 				v[V_ALPHA]->v.d <= 0.05 || bool_val(v[V_DIE]) || spr_id == SPR_DISSOLVE ||
 				(st_id == SPR_LOOP && spr_id != SPR_LOOP)) {
 			v_skip++;
@@ -718,15 +772,26 @@ static void ABI smokestep_hook(void *self, void *other) {
 		}
 		CloudSnap s0, sa, sb;
 		take_snap(self, &s0);
-		uint32_t dirty_sent0[2] = { g_dirty_list[0], g_dirty_list[1] };
+		int nt0 = ss_walk_list(g_test_list, ss_t0);
+		if (nt0 < 0 || !s0.has_af || !s0.has_am || !s0.has_al) {
+			v_skip++;
+			orig_step(self, other);
+			goto done;
+		}
+		for (int i = 0; i < nt0; i++)
+			memcpy(ss_tw[i], ss_t0[i], 12);
 		uint32_t test_sent0[2] = { g_test_list[0], g_test_list[1] };
 		int saved_anim_rep = fx_anim_repeat;
 		int handled = run_native(self, other, v, fr, 1);
-		if (!handled) {
+		int nda = ss_walk_list(g_dirty_list, ss_da);
+		int nta = ss_walk_list(g_test_list, ss_ta);
+		if (!handled || nda < 0 || nta < 0) {
 			fx_anim_repeat = saved_anim_rep;
-			restore_snap(self, &s0);
-			g_dirty_list[0] = dirty_sent0[0]; g_dirty_list[1] = dirty_sent0[1];
+			if (nda > 0) ss_reset_list(g_dirty_list, ss_da, nda);
+			if (nta > 0) ss_reset_list(g_test_list, ss_ta, nta);
+			for (int i = 0; i < nt0; i++) memcpy(ss_t0[i], ss_tw[i], 12);
 			g_test_list[0] = test_sent0[0]; g_test_list[1] = test_sent0[1];
+			restore_snap(self, &s0);
 			v_skip++;
 			orig_step(self, other);
 			goto done;
@@ -734,17 +799,27 @@ static void ABI smokestep_hook(void *self, void *other) {
 		if (ss_fault)
 			v[V_OFFSET]->v.d += 1.0;
 		take_snap(self, &sa);
-		// Restore everything (including dirty/test lists if !in_place called SetPosition) before running original
-		restore_snap(self, &s0);
-		g_dirty_list[0] = dirty_sent0[0]; g_dirty_list[1] = dirty_sent0[1];
+		// Restore everything (dirty/test lists including all pre-existing nodes, SetSpriteIndex fields, vars)
+		if (nda > 0) ss_reset_list(g_dirty_list, ss_da, nda);
+		if (nta > 0) ss_reset_list(g_test_list, ss_ta, nta);
+		for (int i = 0; i < nt0; i++) memcpy(ss_t0[i], ss_tw[i], 12);
 		g_test_list[0] = test_sent0[0]; g_test_list[1] = test_sent0[1];
+		restore_snap(self, &s0);
 		fx_anim_repeat = saved_anim_rep;
 		orig_step(self, other);
 		take_snap(self, &sb);
+		int ndb = ss_walk_list(g_dirty_list, ss_db);
+		int ntb = ss_walk_list(g_test_list, ss_tb);
 
 		int ok = (sa.x == sb.x && sa.y == sb.y && sa.spr == sb.spr &&
+			sa.img_idx == sb.img_idx && sa.img_spd == sb.img_spd && sa.fld_184 == sb.fld_184 &&
+			sa.flags == sb.flags && memcmp(sa.bbox, sb.bbox, 16) == 0 &&
 			sa.dir == sb.dir && sa.spd == sb.spd && sa.hspd == sb.hspd && sa.vspd == sb.vspd &&
+			nda == ndb && (nda <= 0 || memcmp(ss_da, ss_db, (size_t)nda * sizeof(void *)) == 0) &&
+			nta == ntb && (nta <= 0 || memcmp(ss_ta, ss_tb, (size_t)nta * sizeof(void *)) == 0) &&
 			sa.has_af == sb.has_af && (!sa.has_af || memcmp(&sa.a_float.v, &sb.a_float.v, 8) == 0) &&
+			sa.has_am == sb.has_am && (!sa.has_am || memcmp(&sa.a_max.v, &sb.a_max.v, 8) == 0) &&
+			sa.has_al == sb.has_al && (!sa.has_al || memcmp(&sa.a_loop.v, &sb.a_loop.v, 8) == 0) &&
 			sa.has_obj == sb.has_obj && (!sa.has_obj ||
 				((sa.v_obj.kind & 0xffffffu) == (sb.v_obj.kind & 0xffffffu) &&
 				 memcmp(&sa.v_obj.v, &sb.v_obj.v, 8) == 0)));
@@ -808,6 +883,7 @@ void smokestep_native_install(void) {
 	g_functions = (RunnerFunc **)so_symbol(&yoyoloader_mod, "the_functions");
 	g_cur_function = (RunnerFunc **)so_symbol(&yoyoloader_mod, "g_pFunction");
 	g_global_obj = (void **)so_symbol(&yoyoloader_mod, "g_pGlobal");
+	g_object_hash = (void **)so_symbol(&yoyoloader_mod, "g_ObjectHash");
 	std_get_fn = so_symbol(&yoyoloader_mod, "_ZN12YYObjectBase19InternalGetYYVarRefEi");
 	std_ref_fn = so_symbol(&yoyoloader_mod, "_ZN12YYObjectBase20InternalGetYYVarRefLEi");
 	fn_var_ref = (ref_fn)std_ref_fn;
@@ -845,6 +921,18 @@ void smokestep_native_install(void) {
 		debugPrintf("native smoke cloud Step: NOT installed (objects)\n");
 		return;
 	}
+	if (g_object_hash && *g_object_hash) {
+		void *map = *g_object_hash;
+		void *buckets = rd_ptr(map, 0);
+		uint32_t mask = rd_u32(map, 4);
+		for (void *entry = rd_ptr(buckets, (size_t)((uint32_t)obj_player_id & mask) * 8u);
+				entry; entry = rd_ptr(entry, 4)) {
+			if (rd_i32(entry, 8) == obj_player_id) {
+				obj_player_ptr = rd_ptr(entry, 12);
+				break;
+			}
+		}
+	}
 	orig_step = (event_fn)entry_hook(ev, smokestep_hook);
 	if (!orig_step)
 		return;
@@ -865,7 +953,7 @@ void smokestep_native_report(int frames) {
 	if (ss_verify || ss_ab || ss_prof || st_native || st_contact_fb || st_admit_fb) {
 		float f = (float)frames;
 		if (ss_verify)
-			debugPrintf("[SMOKESTEP] /f: nat %.1f (app %.1f set %.1f act %.1f) contact_fb %.1f admit_fb %.1f%s | verify ok %u (act %u) mismatch %u skip %u\n",
+			debugPrintf("[SMOKESTEP] /f: nat %.1f (app %.1f set %.1f act %.1f) contact_fb %.1f admit_fb %.1f%s | verify ok %u (pact %u) mismatch %u skip %u\n",
 				st_native / f, st_approach / f, st_settled / f, st_actor_hit / f, st_contact_fb / f, st_admit_fb / f,
 				ss_ab ? (ab_off ? " | A/B off" : " | A/B on") : "",
 				v_ok, v_actor_ok, v_bad, v_skip);
