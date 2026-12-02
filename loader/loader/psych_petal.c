@@ -465,10 +465,12 @@ static int native_step(void *self, void *other, int verify_pass, int inject_faul
 	float x_f = (float)x_val;
 
 	// Guard every derived value BEFORE consuming RNG or mutating state (prevents Inf/NaN divergence)
+	double probe_y_guard = is_col ? ((double)y2_f - (1.0 - spd) * 30.0) : 0.0;
 	if (!isfinite(base_x) || !isfinite(base_x_eff) || !isfinite(mh) || !isfinite(mv) || !isfinite(vsp) ||
 		!isfinite(y1_d) || !isfinite(y1_f) || !isfinite(y2_d) || !isfinite(y2_f) ||
 		!isfinite(spd) || !isfinite(offset) || !isfinite(x_clean) || !isfinite(x_clean_f) ||
 		!isfinite(x_val) || !isfinite(x_f) || !isfinite((double)y2_f - rh) ||
+		(is_col && (!isfinite(probe_y_guard) || !isfinite(probe_y_guard - 20.0) || !isfinite((float)probe_y_guard))) ||
 		(will_turn && (!isfinite(dir * 8.0) || !isfinite((dir * 8.0) * size)))) {
 		ns_reject[3]++;
 		return 0;
@@ -498,10 +500,22 @@ static int native_step(void *self, void *other, int verify_pass, int inject_faul
 	spd_v->val = spd;
 	dir_v->val = dir;
 
-	// Preserve SetPosition's dirty-flag effect if the two y moves cancelled while x stayed fixed
-	if (y1_f != inst_y && y2_f == inst_y && x_f == inst_x)
-		set_position(self, inst_x, y1_f);
-	set_position(self, x_f, y2_f);
+	// Preserve -0.0 sign bits on equal-coordinate writes (original SV_Y/SV_X return early on float equality)
+	float y_stored = (y1_f == inst_y) ? inst_y : y1_f;
+	y_stored = (y2_f == y_stored) ? y_stored : y2_f;
+	float x_stored = (x_f == inst_x) ? inst_x : x_f;
+
+	if (verify_pass) {
+		// Trial pass is non-colliding and non-destroying: write x/y directly so SetPosition does not
+		// mutate bounding-box dirty flags or collision-list membership before orig_petal_step runs.
+		memcpy((uint8_t *)self + 0xb8, &x_stored, 4);
+		memcpy((uint8_t *)self + 0xbc, &y_stored, 4);
+	} else {
+		// Preserve SetPosition's dirty-flag effect if the two y moves cancelled while x stayed fixed
+		if (y1_f != inst_y && y2_f == inst_y && x_f == inst_x)
+			set_position(self, inst_x, y1_f);
+		set_position(self, x_stored, y_stored);
+	}
 
 	double cur_x = (double)f32_at(self, 0xb8);
 	double cur_y = (double)f32_at(self, 0xbc);
@@ -629,7 +643,8 @@ static void restore_petal(void *self, const petal_snap *s) {
 		if (v)
 			*v = s->vars[i];
 	}
-	set_position(self, s->x, s->y);
+	memcpy((uint8_t *)self + 0xb8, &s->x, 4);
+	memcpy((uint8_t *)self + 0xbc, &s->y, 4);
 	if (rng_state && rng_index) {
 		memcpy(rng_state, s->rng, sizeof(s->rng));
 		*rng_index = s->rng_i;
