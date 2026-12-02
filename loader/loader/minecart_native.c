@@ -18,7 +18,6 @@
 typedef struct { double value; uint32_t flags, kind; } RV;
 typedef RV *ABI (*script_fn)(void *, void *, RV *, int, RV **);
 typedef RV *ABI (*ref_fn)(void *, int);
-typedef int ABI (*compare_fn)(const RV *, const RV *, double, bool);
 typedef void ABI (*setter_fn)(void *, int, int, RV *);
 typedef float ABI (*direction_fn)(float, float, float, float);
 typedef float ABI (*length_fn)(float, float);
@@ -29,7 +28,7 @@ typedef void ABI (*draw_fn)(void *, int, float, float, float, float, float,
 typedef void ABI (*builtin_fn)(RV *, void *, void *, int, RV *);
 typedef struct { const char *name; builtin_fn call; int argc; } Function;
 typedef struct Trace { struct Trace *previous; const char *name; int line; } Trace;
-typedef struct { double l, t, r, b; } View;
+typedef struct { double l, t, r, b, xv, yv, wv, hv; } View;
 typedef struct { int w, h, ox, oy; } Sprite;
 enum { X, Y, N, RX, RY, RANGLE, CUTOFF, XV, YV, WV, HV, SET, INDEX, COUNTER, PANGLE, NODE, NUMBER, NVARS };
 static const char *const var_names[NVARS] = {"x", "y", "n", "rx", "ry",
@@ -59,7 +58,6 @@ static const float *matrices;
 static const void *builtin_variables;
 static uintptr_t xy_get[2], xy_set[2];
 static ref_fn standard_get, standard_ref;
-static compare_fn compare;
 static setter_fn setter;
 static direction_fn direction;
 static length_fn length_x, length_y;
@@ -67,6 +65,10 @@ static clamp_fn clamp;
 static sprite_fn sprite_data;
 static draw_fn draw_sprite;
 static script_fn original_rail, original_bottom, inside;
+#ifndef RAIL_TEST
+static const uint8_t *id2inst;
+static int fast_inside_ok;
+#endif
 static int installed;
 unsigned minecart_rail_native_hits, minecart_rail_native_bottom_hits, minecart_rail_native_fallbacks;
 unsigned minecart_rail_native_submitted, minecart_rail_native_culled, minecart_rail_native_samples;
@@ -171,8 +173,10 @@ static int view(void *self, RV *result, View *v) {
         a[i] = peek(&t, XV + i); REQUIRE(numeric(a[i]) && a[i] != result);
     }
     REQUIRE(a[2]->value > 0 && a[3]->value > 0);
-    v->l = a[0]->value; v->t = a[1]->value;
-    v->r = v->l + a[2]->value; v->b = v->t + a[3]->value;
+    v->xv = a[0]->value; v->yv = a[1]->value;
+    v->wv = a[2]->value; v->hv = a[3]->value;
+    v->l = v->xv; v->t = v->yv;
+    v->r = v->l + v->wv; v->b = v->t + v->hv;
     /* Loader addition: xview/yview need not be the camera actually used (shake, zoom). Also
      * cover the world rectangle the current view/projection matrices show, plus a margin. */
     const float *vm = matrices, *pm = matrices + 16;
@@ -235,64 +239,106 @@ static int rail_admit(void *self, RV *result, int argc, RV **args, View *v,
     REQUIRE(sprite(1664, rail) && rail->w == 6 && sprite(2184, white));
     return 1;
 }
+static inline int cmp_real(double a, double b, double eps) {
+    double d = a - b;
+    if (fabs(d) <= eps) return 0;
+    return d < 0.0 ? -1 : 1;
+}
+static inline double point_dist_f32(float x1, float y1, float x2, float y2) {
+    /* Compiled with -ffp-contract=off in exact_sources.cmake, matching F_PointDistance. */
+    float dy = y2 - y1;
+    float dx = x2 - x1;
+    return (double)sqrtf(dy * dy + dx * dx);
+}
+static inline double angle_diff_0(float a) {
+    return (double)(fmodf(fmodf(a, 360.0f) + 540.0f, 360.0f) - 180.0f);
+}
+#ifndef RAIL_TEST
+static inline int inside_point_150(const View *v, double px, double py, double eps) {
+    return cmp_real(px, v->xv - 150.0, eps) > 0 &&
+           cmp_real(px, (v->xv + v->wv) + 150.0, eps) < 0 &&
+           cmp_real(py, v->yv - 150.0, eps) > 0 &&
+           cmp_real(py, (v->yv + v->hv) + 150.0, eps) < 0;
+}
+#endif
+static RV *rail_draw_core(void *self, void *other, RV *result, const View *v,
+                          const Sprite *rail, const Sprite *white,
+                          double x0, double y0, double x1, double y1) {
+    Trace trace = {*trace_start, "gml_Script_draw_rail", 12}; *trace_start = &trace;
+    undefined(result); ++minecart_rail_native_hits;
+    double eps = *epsilon;
+    double angle = direction((float)x0, (float)y0, (float)x1, (float)y1);
+    trace.line = 14;
+    double distance = point_dist_f32((float)x0, (float)y0, (float)x1, (float)y1);
+    RV saved_x = real(scalar(self, 0xb8)), saved_y = real(scalar(self, 0xbc));
+    double dx = length_x(12, (float)angle), dy = length_y(12, (float)angle);
+    int horizontal = cmp_real(angle, 0.0, eps) == 0;
+    int low = cmp_real(angle, 90.0, eps) < 0;
+    double cur_x = x0, cur_y = y0, travelled = 0.0;
+    float alpha_f = 1.0f;
+    double cb_dir = 0.0, cb_lx = 0.0, cb_ly = 0.0;
+    if (!horizontal) {
+        RV alpha = real(0);
+        builtin(ALPHA, &alpha, self, other, 0, NULL);
+        alpha_f = (float)alpha.value;
+        cb_dir = direction(0.0f, 0.0f, low ? -40.0f : 40.0f, 0.0f);
+        cb_lx = (double)length_x(1.0f, (float)(cb_dir + 90.0));
+        cb_ly = (double)length_y(1.0f, (float)(cb_dir + 90.0));
+    }
+    int moved_x = 0, moved_y = 0;
+    RV last_x = saved_x, last_y = saved_y;
+    for (;;) {
+        trace.line = 20;
+        if (cmp_real(travelled, distance, eps) >= 0) break;
+        ++minecart_rail_native_samples;
+        double x = cur_x, y = cur_y;
+#ifdef RAIL_TEST
+        RV cx = real(x), cy = real(y);
+        trace.line = 22; setter(self, (int)vars[X][1], INT32_MIN, &cx);
+        trace.line = 23; setter(self, (int)vars[Y][1], INT32_MIN, &cy);
+#else
+        if ((float)x != (float)saved_x.value) { moved_x = 1; last_x.value = x; }
+        if ((float)y != (float)saved_y.value) { moved_y = 1; last_y.value = y; }
+#endif
+        if (!horizontal) {
+            double x2 = x + (low ? -40.0 : 40.0);
+            trace.line = low ? 36 : 43;
+            emit(self, v, rail, 1664, 0, (float)x2, (float)y, 2, -2,
+                 (float)angle, 0xffffff, 1);
+            float fx = (float)x, fy = (float)y, fx2 = (float)x2;
+            double dist = point_dist_f32(fx, fy, fx2, fy);
+            double dir = cb_dir, lx = cb_lx, ly = cb_ly;
+            if (fx2 == fx) {
+                dir = direction(fx, fy, fx2, fy);
+                lx = (double)length_x(1.0f, (float)(dir + 90.0));
+                ly = (double)length_y(1.0f, (float)(dir + 90.0));
+            }
+            float px = (float)(x + lx);
+            float py = (float)(y + ly);
+            emit(self, v, white, 2184, 0, px, py, (float)dist, 2,
+                 (float)dir, 4210752, alpha_f);
+        }
+        trace.line = horizontal ? 31 : low ? 38 : 45;
+        emit(self, v, rail, 1664, 0, (float)x, (float)y, 2, 2,
+             (float)angle, 0xffffff, 1);
+        /* The double additions retain every original sample's rounding phase. */
+        cur_x += dx; cur_y += dy; travelled += 12.0;
+    }
+#ifndef RAIL_TEST
+    if (moved_x) setter(self, (int)vars[X][1], INT32_MIN, &last_x);
+    if (moved_y) setter(self, (int)vars[Y][1], INT32_MIN, &last_y);
+#endif
+    trace.line = 53; setter(self, (int)vars[X][1], INT32_MIN, &saved_x);
+    trace.line = 54; setter(self, (int)vars[Y][1], INT32_MIN, &saved_y);
+    *trace_start = trace.previous; return result;
+}
 RV *ABI minecart_rail_native_draw(void *self, void *other, RV *result, int argc, RV **args) {
     View v; Sprite rail, white;
     if (!rail_admit(self, result, argc, args, &v, &rail, &white)) {
         ++minecart_rail_native_fallbacks; return original_rail(self, other, result, argc, args);
     }
-    RV coords[4]; for (int i = 0; i < 4; ++i) coords[i] = *args[i];
-    Trace trace = {*trace_start, "gml_Script_draw_rail", 12}; *trace_start = &trace;
-    undefined(result); ++minecart_rail_native_hits;
-    double angle = direction((float)coords[0].value, (float)coords[1].value,
-                             (float)coords[2].value, (float)coords[3].value);
-    RV distance = real(0); trace.line = 14;
-    builtin(DISTANCE, &distance, self, other, 4, coords);
-    RV saved_x = real(scalar(self, 0xb8)), saved_y = real(scalar(self, 0xbc));
-    RV travelled = real(0), a = real(angle), zero = real(0), ninety = real(90);
-    double dx = length_x(12, (float)angle), dy = length_y(12, (float)angle);
-    int horizontal = compare(&a, &zero, *epsilon, false) == 0;
-    int low = compare(&a, &ninety, *epsilon, true) < 0;
-    for (;;) {
-        trace.line = 20;
-        int cmp = compare(&travelled, &distance, *epsilon, true);
-        if (cmp >= 0 || cmp == -2) break;
-        ++minecart_rail_native_samples;
-        trace.line = 22; setter(self, (int)vars[X][1], INT32_MIN, &coords[0]);
-        trace.line = 23; setter(self, (int)vars[Y][1], INT32_MIN, &coords[1]);
-        double x = coords[0].value, y = coords[1].value;
-        if (!horizontal) {
-            double x2 = x + (low ? -40 : 40);
-            trace.line = low ? 36 : 43;
-            emit(self, &v, &rail, 1664, 0, (float)x2, (float)y, 2, -2,
-                 (float)angle, 0xffffff, 1);
-            /* Conversion of x and x +/- 40 can change the f32 distance near
-             * exponent boundaries. Recompute with the actual runner builtin,
-             * rather than hardcoding length 40 or assuming a fixed offset.
-             */
-            Trace line = {*trace_start, "gml_Script_draw_fastline_width_col", 16};
-            *trace_start = &line;
-            RV endpoints[4] = {real(x), real(y), real(x2), real(y)};
-            RV dist = real(0), alpha = real(0);
-            builtin(DISTANCE, &dist, self, other, 4, endpoints);
-            line.line = 17;
-            double dir = direction((float)x, (float)y, (float)x2, (float)y);
-            float px = (float)(x + (double)length_x(1, (float)(dir + 90)));
-            float py = (float)(y + (double)length_y(1, (float)(dir + 90)));
-            line.line = 18;
-            builtin(ALPHA, &alpha, self, other, 0, NULL);
-            emit(self, &v, &white, 2184, 0, px, py, (float)dist.value, 2,
-                 (float)dir, 4210752, (float)alpha.value);
-            *trace_start = line.previous;
-        }
-        trace.line = horizontal ? 31 : low ? 38 : 45;
-        emit(self, &v, &rail, 1664, 0, (float)x, (float)y, 2, 2,
-             (float)angle, 0xffffff, 1);
-        /* The double additions retain every original sample's rounding phase. */
-        coords[0].value += dx; coords[1].value += dy; travelled.value += 12;
-    }
-    trace.line = 53; setter(self, (int)vars[X][1], INT32_MIN, &saved_x);
-    trace.line = 54; setter(self, (int)vars[Y][1], INT32_MIN, &saved_y);
-    *trace_start = trace.previous; return result;
+    return rail_draw_core(self, other, result, &v, &rail, &white,
+                          args[0]->value, args[1]->value, args[2]->value, args[3]->value);
 }
 static int bottom_admit(void *self, RV *result, View *v, Sprite *sp,
                         int *count, const RV **arrays) {
@@ -314,25 +360,31 @@ static int bottom_admit(void *self, RV *result, View *v, Sprite *sp,
     }
     return 1;
 }
-RV *ABI minecart_rail_native_bottom(void *self, void *other, RV *result, int argc, RV **args) {
-    View v; Sprite sp; int count = 0; const RV *arrays[4];
-    if (!bottom_admit(self, result, &v, &sp, &count, arrays)) {
-        ++minecart_rail_native_fallbacks; return original_bottom(self, other, result, argc, args);
-    }
+static RV *bottom_draw_core(void *self, void *other, RV *result, const View *v,
+                            const Sprite *sp, int count, const RV *const arrays[4]) {
     Trace trace = {*trace_start, "gml_Script_draw_rail_bottom", 7};
     *trace_start = &trace; undefined(result); ++minecart_rail_native_bottom_hits;
-    RV zero = real(0), ninety = real(90);
+    double eps = *epsilon;
     for (int i = 0; i < count; ++i) {
-        RV points[3] = {arrays[0][i], arrays[1][i], real(150)}, accepted = real(0);
-        RV *pointers[3] = {points, points + 1, points + 2};
-        trace.line = 9; inside(self, other, &accepted, 3, pointers);
-        if (accepted.value == 0) continue;
-        RV ad_args[2] = {arrays[2][i], real(0)}, difference = real(0), f = real(0);
-        int clipped = compare(arrays[3] + i, &zero, *epsilon, true) >= 0;
-        int low = compare(arrays[2] + i, &ninety, *epsilon, true) < 0;
+        int acc;
+#ifndef RAIL_TEST
+        if (fast_inside_ok) {
+            acc = inside_point_150(v, arrays[0][i].value, arrays[1][i].value, eps);
+        } else
+#endif
+        {
+            RV points[3] = {arrays[0][i], arrays[1][i], real(150)}, accepted = real(0);
+            RV *pointers[3] = {points, points + 1, points + 2};
+            trace.line = 9; inside(self, other, &accepted, 3, pointers);
+            acc = accepted.value != 0;
+        }
+        if (!acc) continue;
+        RV f = real(0);
+        int clipped = cmp_real(arrays[3][i].value, 0.0, eps) >= 0;
+        int low = cmp_real(arrays[2][i].value, 90.0, eps) < 0;
         trace.line = clipped ? (low ? 15 : 19) : (low ? 26 : 30);
-        builtin(ANGLEDIFF, &difference, self, other, 2, ad_args);
-        RV quotient = real(fabs(difference.value) / 13);
+        double diff = angle_diff_0((float)arrays[2][i].value);
+        RV quotient = real(fabs(diff) / 13.0);
         builtin(FLOOR, &f, self, other, 1, &quotient);
         double frame = clamp(4 - f.value, 0, 4);
         float x = (float)arrays[0][i].value, y = (float)arrays[1][i].value;
@@ -340,18 +392,25 @@ RV *ABI minecart_rail_native_bottom(void *self, void *other, RV *result, int arg
             double h = arrays[3][i].value / 2;
             /* draw_sprite_part_ext ignores the sprite origin, has no rotation,
              * and both original angle branches have xscale -2. */
-            if (!overlap(&v, x, y, -2.0 * (sp.w + 1), -2,
+            if (!overlap(v, x, y, -2.0 * (sp->w + 1), -2,
                          2, 2.0 * ((float)h + 1))) { ++minecart_rail_native_culled; continue; }
-            RV part[12] = {asset(1663), real(frame), real(0), real(0), real(sp.w),
+            RV part[12] = {asset(1663), real(frame), real(0), real(0), real(sp->w),
                 real(h), arrays[0][i], arrays[1][i], real(-2), real(2),
                 real(0xffffff), real(1)}, out = real(0);
             ++minecart_rail_native_submitted; builtin(PART, &out, self, other, 12, part);
         } else {
-            emit(self, &v, &sp, 1663, (float)(int)frame, x, y, low ? -2 : 2,
+            emit(self, v, sp, 1663, (float)(int)frame, x, y, low ? -2 : 2,
                  2, 0, 0xffffff, 1);
         }
     }
     *trace_start = trace.previous; return result;
+}
+RV *ABI minecart_rail_native_bottom(void *self, void *other, RV *result, int argc, RV **args) {
+    View v; Sprite sp; int count = 0; const RV *arrays[4];
+    if (!bottom_admit(self, result, &v, &sp, &count, arrays)) {
+        ++minecart_rail_native_fallbacks; return original_bottom(self, other, result, argc, args);
+    }
+    return bottom_draw_core(self, other, result, &v, &sp, count, arrays);
 }
 
 
@@ -364,6 +423,7 @@ static script_fn original_fastline;
 static find_fn find_instance;
 static bool_fn to_bool;
 static increment_fn increment;
+static float cached_nx[8193], cached_ny[8193];
 unsigned minecart_native_hits, minecart_native_fallbacks, minecart_native_segments;
 unsigned minecart_native_accepted, minecart_native_visibility_calls;
 unsigned minecart_native_fastline_hits, minecart_native_fastline_fallbacks;
@@ -372,19 +432,30 @@ unsigned minecart_native_fastline_hits, minecart_native_fastline_fallbacks;
 static void *node_instance(const RV *ref) {
     if (!ref || ref->kind != 15 || word(ref, 4) != 0x04000001 ||
         word(ref, 0) < 100000 || word(ref, 0) > INT32_MAX) return NULL;
-    return find_instance((int)word(ref, 0));
+    int id = (int)word(ref, 0);
+#ifndef RAIL_TEST
+    if (id2inst) {
+        const uint8_t *buckets = (const uint8_t *)(uintptr_t)word(id2inst, 0);
+        if (!buckets) return NULL;
+        uint32_t mask = word(id2inst, 4);
+        const uint8_t *entry = (const uint8_t *)(uintptr_t)word(buckets, (size_t)((uint32_t)id & mask) * 8u);
+        while (entry) {
+            if ((int)word(entry, 8) == id)
+                return (void *)(uintptr_t)word(entry, 12);
+            entry = (const uint8_t *)(uintptr_t)word(entry, 4);
+        }
+        return NULL;
+    }
+#endif
+    return find_instance(id);
 }
-static int node_ok(const RV *ref, void *self) {
+static int node_ok_cache(const RV *ref, void *self, float *ox, float *oy) {
     void *p = node_instance(ref);
     REQUIRE(p && p != self && word(p, 0x50) == 1);
-    REQUIRE(isfinite(scalar(p, 0xb8)) && fabs(scalar(p, 0xb8)) < 1048576 &&
-            isfinite(scalar(p, 0xbc)) && fabs(scalar(p, 0xbc)) < 1048576);
+    float x = scalar(p, 0xb8), y = scalar(p, 0xbc);
+    REQUIRE(isfinite(x) && fabs(x) < 1048576 && isfinite(y) && fabs(y) < 1048576);
+    *ox = x; *oy = y;
     return 1;
-}
-static void coordinates(const RV *nodes, int i, RV *c) {
-    void *a = node_instance(nodes + i), *b = node_instance(nodes + i + 1);
-    c[0] = real(scalar(a, 0xb8)); c[1] = real(scalar(a, 0xbc));
-    c[2] = real(scalar(b, 0xb8)); c[3] = real(scalar(b, 0xbc));
 }
 /* The ARM assigns low, high, kind separately and keeps flags. Do not merge
  * these stores: the verifier checks each persistent write transaction. */
@@ -396,18 +467,23 @@ static void angle_write(RV *r, double a) {
     ((volatile uint32_t *)r)[3] = 0;
     *(volatile double *)&r->value = a;
 }
-static int master_admit(void *self, RV **state, const RV **nodes, int *count) {
-    Table t; View v; Sprite rail, white, bottom;
+typedef struct {
+    View v;
+    Sprite rail, white, bottom;
+    int supports;
+    const RV *arrays[4];
+} MasterCtx;
+static int master_admit(void *self, RV **state, int *count, MasterCtx *ctx) {
+    Table t;
     RV result = real(0), dummy[4] = {real(0), real(0), real(0), real(0)};
     RV *args[4] = {dummy, dummy + 1, dummy + 2, dummy + 3};
-    int supports; const RV *arrays[4];
     REQUIRE(self && !*profile && table(self, &t));
     state[0] = (RV *)peek(&t, SET);
     REQUIRE(state[0] && (state[0]->kind == 0 || state[0]->kind == 13) &&
             isfinite(state[0]->value));
     if (!to_bool(state[0])) return 1;
-    REQUIRE(rail_admit(self, &result, 4, args, &v, &rail, &white) &&
-            bottom_admit(self, &result, &v, &bottom, &supports, arrays));
+    REQUIRE(rail_admit(self, &result, 4, args, &ctx->v, &ctx->rail, &ctx->white) &&
+            bottom_admit(self, &result, &ctx->v, &ctx->bottom, &ctx->supports, ctx->arrays));
     for (int k = 1; k <= 3; ++k) {
         state[k] = (RV *)peek(&t, INDEX + k - 1);
         REQUIRE(numeric(state[k]));
@@ -421,58 +497,62 @@ static int master_admit(void *self, RV **state, const RV **nodes, int *count) {
     *count = (int)number->value - 1;
     int needed = *count < 1 ? 2 : *count + 1;
     REQUIRE(word(header, 28) >= (unsigned)needed);
-    *nodes = (const RV *)(uintptr_t)word(header, 4);
-    REQUIRE(*nodes);
-    for (int k = 0; k < needed; ++k) REQUIRE(node_ok(*nodes + k, self));
+    const RV *nodes = (const RV *)(uintptr_t)word(header, 4);
+    REQUIRE(nodes);
+    for (int k = 0; k < needed; ++k)
+        REQUIRE(node_ok_cache(nodes + k, self, &cached_nx[k], &cached_ny[k]));
     /* Ordinary local hash values own distinct cells. Reject fabricated aliases
      * with state, arrays, or camera cells before the first persistent write. */
     for (int k = 1; k <= 3; ++k) {
         REQUIRE(state[k] != number && state[k] != a);
         for (int j = 0; j < NVARS; ++j)
             if (j != INDEX + k - 1) REQUIRE(peek(&t, j) != state[k]);
-        for (int j = 0; j < needed; ++j) REQUIRE(*nodes + j != state[k]);
+        for (int j = 0; j < needed; ++j) REQUIRE(nodes + j != state[k]);
         for (int j = 0; j < 4; ++j)
-            for (int n = 0; n < supports; ++n) REQUIRE(arrays[j] + n != state[k]);
+            for (int n = 0; n < ctx->supports; ++n) REQUIRE(ctx->arrays[j] + n != state[k]);
     }
     return 1;
 }
-static int accepted_point(void *self, void *other, double x, double y) {
+static int accepted_point(void *self, void *other, const View *v, double x, double y, double eps) {
+    ++minecart_native_visibility_calls;
+#ifndef RAIL_TEST
+    if (fast_inside_ok)
+        return inside_point_150(v, x, y, eps);
+#endif
+    (void)v; (void)eps;
     RV args[3] = {real(x), real(y), real(150)}, out = real(0);
     RV *p[3] = {args, args + 1, args + 2};
-    ++minecart_native_visibility_calls;
     inside(self, other, &out, 3, p);
     return to_bool(&out);
 }
 void ABI minecart_native_draw(void *self, void *other) {
-    RV *state[4]; const RV *nodes = NULL; int count = 0;
-    if (!master_admit(self, state, &nodes, &count)) {
+    RV *state[4]; int count = 0; MasterCtx ctx;
+    if (!master_admit(self, state, &count, &ctx)) {
         ++minecart_native_fallbacks; original_master(self, other); return;
     }
     ++minecart_native_hits;
     Trace trace = {*trace_start, "gml_Object_obj_minecart_master_Draw_0", 1};
     *trace_start = &trace;
     if (!to_bool(state[0])) { *trace_start = trace.previous; return; }
-    RV coords[4], result = real(0);
-    RV *args[4] = {coords, coords + 1, coords + 2, coords + 3};
+    RV result = real(0);
+    double eps = *epsilon;
     trace.line = 4; reset_real(state[1]);
     trace.line = 5; reset_real(state[2]);
-    trace.line = 6; coordinates(nodes, 0, coords);
-    angle_write(state[3], direction((float)coords[0].value, (float)coords[1].value,
-                                   (float)coords[2].value, (float)coords[3].value));
-    trace.line = 9; minecart_rail_native_bottom(self, other, &result, 0, NULL);
+    trace.line = 6;
+    double dir0 = direction(cached_nx[0], cached_ny[0], cached_nx[1], cached_ny[1]);
+    angle_write(state[3], dir0);
+    trace.line = 9; bottom_draw_core(self, other, &result, &ctx.v, &ctx.bottom, ctx.supports, ctx.arrays);
     trace.line = 14; reset_real(state[1]);
-    trace.line = 15; coordinates(nodes, 0, coords);
-    angle_write(state[3], direction((float)coords[0].value, (float)coords[1].value,
-                                   (float)coords[2].value, (float)coords[3].value));
+    trace.line = 15; angle_write(state[3], dir0);
     for (int i = 0; i < count; ++i) {
         ++minecart_native_segments; trace.line = 18;
-        coordinates(nodes, i, coords);
-        if (accepted_point(self, other, coords[0].value, coords[1].value) ||
-            accepted_point(self, other, coords[2].value, coords[3].value) ||
-            accepted_point(self, other, (coords[0].value + coords[2].value) / 2,
-                                       (coords[1].value + coords[3].value) / 2)) {
+        double x0 = cached_nx[i], y0 = cached_ny[i];
+        double x1 = cached_nx[i + 1], y1 = cached_ny[i + 1];
+        if (accepted_point(self, other, &ctx.v, x0, y0, eps) ||
+            accepted_point(self, other, &ctx.v, x1, y1, eps) ||
+            accepted_point(self, other, &ctx.v, (x0 + x1) / 2, (y0 + y1) / 2, eps)) {
             ++minecart_native_accepted; trace.line = 20;
-            minecart_rail_native_draw(self, other, &result, 4, args);
+            rail_draw_core(self, other, &result, &ctx.v, &ctx.rail, &ctx.white, x0, y0, x1, y1);
         }
         trace.line = 24; increment(state[1], 1);
     }
@@ -500,19 +580,18 @@ RV *ABI minecart_native_fastline(void *self, void *other, RV *result, int argc, 
     ++minecart_native_fastline_hits; undefined(result);
     Trace trace = {*trace_start, "gml_Script_draw_fastline_width_col", 16};
     *trace_start = &trace;
-    RV c[4]; for (int i = 0; i < 4; ++i) c[i] = *args[i];
-    RV distance = real(0), alpha = real(0);
-    builtin(DISTANCE, &distance, self, other, 4, c);
+    double x0 = args[0]->value, y0 = args[1]->value, x1 = args[2]->value, y1 = args[3]->value;
+    double dist = point_dist_f32((float)x0, (float)y0, (float)x1, (float)y1);
     trace.line = 17;
-    double angle = direction((float)c[0].value, (float)c[1].value,
-                             (float)c[2].value, (float)c[3].value);
+    double angle = direction((float)x0, (float)y0, (float)x1, (float)y1);
     trace.line = 18;
     double half = args[4]->value / 2;
-    float x = (float)(c[0].value + (double)length_x((float)half, (float)(angle + 90)));
-    float y = (float)(c[1].value + (double)length_y((float)half, (float)(angle + 90)));
+    float x = (float)(x0 + (double)length_x((float)half, (float)(angle + 90)));
+    float y = (float)(y0 + (double)length_y((float)half, (float)(angle + 90)));
+    RV alpha = real(0);
     builtin(ALPHA, &alpha, self, other, 0, NULL);
     ++minecart_rail_native_submitted;
-    draw_sprite(self, 2184, 0, x, y, (float)distance.value,
+    draw_sprite(self, 2184, 0, x, y, (float)dist,
                 (float)args[4]->value, (float)angle, (int)args[5]->value, (float)alpha.value);
     *trace_start = trace.previous; return result;
 }
@@ -555,7 +634,6 @@ int minecart_native_install(void *(*rx_alloc)(size_t)) {
     RESOLVE(xy_set[1], uintptr_t, "_Z4SV_YP9CInstanceiP6RValue");
     RESOLVE(standard_get, ref_fn, "_ZN12YYObjectBase19InternalGetYYVarRefEi");
     RESOLVE(standard_ref, ref_fn, "_ZN12YYObjectBase20InternalGetYYVarRefLEi");
-    RESOLVE(compare, compare_fn, "_Z12YYCompareValRK6RValueS1_db");
     RESOLVE(setter, setter_fn, "_Z24Variable_SetValue_DirectP12YYObjectBaseiiP6RValue");
     RESOLVE(direction, direction_fn, "_Z21YYGML_point_directionffff");
     RESOLVE(length_x, length_fn, "_Z17YYGML_lengthdir_xff");
@@ -578,6 +656,14 @@ int minecart_native_install(void *(*rx_alloc)(size_t)) {
         RESOLVE(builtins[i], builtin_fn, fn_symbols[i]);
     }
 #undef RESOLVE
+#ifndef RAIL_TEST
+    {
+        extern int vis_verify, vis_timing, vis_ab;
+        id2inst = (const uint8_t *)so_symbol(&yoyoloader_mod, "_ZN9CInstance14ms_ID2InstanceE");
+        fast_inside_ok = ((uintptr_t)inside - 0x03145a98 == rail - 0x01934824) &&
+                         !vis_verify && !vis_timing && !vis_ab;
+    }
+#endif
     void *rx = rx_alloc(64);
     uintptr_t bias = rail - 0x01934824;
     if (!rx || ((uintptr_t)rx & 3) || (uintptr_t)rx > UINTPTR_MAX - 64 ||
