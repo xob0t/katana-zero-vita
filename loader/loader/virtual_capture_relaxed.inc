@@ -20,6 +20,11 @@ static int relaxed_quad(const Quad *q) {
     }
     if (xmax <= 0 || ymax <= 0 || xmin >= 70 || ymin >= 70) return REPLAY_DROP;
     if (xmin >= 0 && ymin >= 0 && xmax <= 70 && ymax <= 70) return REPLAY_KEEP;
+    /* Large finite coordinates lose precision in clip_quad()'s edge intersection
+     * (t can round to 0 or 1, making the clipped polygon depend on winding). Keep
+     * them on the materialization path instead of clipping or dropping. */
+    if (xmin < -1048576.0f || xmax > 1048576.0f ||
+        ymin < -1048576.0f || ymax > 1048576.0f) return -1;
     /* Any corner order and UV layout are allowed. A rotated quad crossing
      * the boundary is clipped by clip_quad() into triangles on [0, 70]^2
      * unless disabled (exp_vcaprotclip0 / exp_vcaprotclipab). */

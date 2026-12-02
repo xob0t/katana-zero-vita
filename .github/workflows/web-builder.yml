@@ -111,6 +111,13 @@ jobs:
             -o replay-store-test -lm
           ./replay-store-test
 
+      - name: virtual_capture_rotclip
+        # Rotated & large-coordinate boundary clipping in virtual_capture_relaxed.inc
+        run: |
+          gcc -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iloader/loader tests/virtual_capture_rotclip_test.c -o vcap-rotclip-test -lm
+          ./vcap-rotclip-test
+
   deploy:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
