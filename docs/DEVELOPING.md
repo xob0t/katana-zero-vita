@@ -162,6 +162,7 @@ Files are in `loader/loader/`. "Exact" means bit-identical game state and draws,
 | A new wavy or rainbow letter on a frozen tick (hit-stop, fr = 0) skips its `while (oscillate_delay > 0) oscillate_delay -= fr` setup until time moves, instead of hanging the game (game bug) | `letter_freeze.c` | none | `exp_letterfreeze0` | `exp_letterfreezerepro` (stops time before each new wavy letter's first Step) | Fix |
 | `inside_screen`, `inside_screen_point` | `visibility_native.c` | none | `exp_visibilitynative0` | `exp_visverify`, `exp_visab` | Exact native |
 | `controller_check_pressed_ext` | `input_native.c` | none | `exp_inputnative0` | | Exact native |
+| `controller_check_pressed` | `pressed_native.c` | none | `exp_pressednative0` | `exp_pressedverify`, `exp_pressedfault` (negative control), `exp_pressedab` | Exact native |
 | `controller_check` | `held_native.c` | none | `exp_heldnative0` | `exp_heldverify`, `exp_heldab` | Exact native |
 | On-screen touch controls hidden, yes/no prompt preselection | `katana.c`, `katana_menu.c` | none | `exp_touchui`; `exp_btnnodraw0` (buttons drawn with colour writes off instead) | | Port UI |
 | Touch controls off: their per-frame events stop, the rest values kept | `touch_controls.c`, `main.c` | `touchControls` | `touchControls=1` | `exp_touchverify`, `exp_touchab` | Visible (no controls); exact for what other code reads |
@@ -324,6 +325,10 @@ Rules:
    - `DrawLayerTilemapElement`: `pause_bg.c` takes the entry hook and hands its original to `tilemap_native_wrap`, so
      the call order is the paused-tile skip, then `tilemap_native.c`, then the runner. `tilemap_native_install` (after
      `pause_bg_install`) takes the entry itself only when pause_bg didn't (`exp_pausetiles0`).
+   - `controller_check_pressed`: `combat30.c` takes the entry hook in `patch_performance()`. In `katana_late_install()`,
+     `pressed_native.c` chains behind it through `combat30_wrap_controller_check_pressed`, so the call order is
+     `combat30.c` (second-pass bullettime suppression), then `pressed_native.c`, then the runner. `pressed_native.c`
+     takes its own entry hook only when `combat30.c` didn't (`exp_c30slowmo0`).
    - `place_native.c` entry-hooks `Command_InstancePlace` and veneers its `RTree::Search` call. `exp_crtverify`
      (`collision_round_trip.c`'s shadow-tree verify, installed earlier) entry-hooks the same function to see every
      first-hit query, so with it the native command doesn't install (only the candidate test): run the shadow-tree

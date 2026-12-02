@@ -969,6 +969,8 @@ void katana_prof_report(int frames) {
 	lightback_native_report(frames);
 	extern void held_native_report(int frames);
 	held_native_report(frames);
+	extern void pressed_native_report(int frames);
+	pressed_native_report(frames);
 	extern void letter_glyph_report(int frames);
 	letter_glyph_report(frames);
 	extern void smokedraw_native_report(int frames);

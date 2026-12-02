@@ -738,6 +738,13 @@ void katana_late_install(void) {
 		extern int held_native_install(void *(*rx_alloc)(size_t));
 		debugPrintf("native controller_check: %s\n", held_native_install(katana_rx_alloc) ? "installed" : "NOT installed");
 	}
+	// Exact native controller_check_pressed (pressed_native.c): ~9-10 calls per frame in gameplay rooms at ~100 us
+	// each. Chains behind combat30.c's entry hook (installed in patch_performance), or takes its own if combat30
+	// didn't hook it. exp_pressednative0: the original script.
+	{
+		extern void pressed_native_install(void);
+		pressed_native_install();
+	}
 	extern int rope_lights;
 	if (!rope_lights) {
 		runner_function **functions = (runner_function **)so_symbol(&yoyoloader_mod, "the_functions");
