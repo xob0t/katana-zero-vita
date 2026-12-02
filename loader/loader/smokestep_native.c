@@ -59,6 +59,7 @@ typedef void ABI (*choose_fn)(RV *res, int argc, RV **args);
 typedef int (*obj_find_fn)(const char *name);
 
 extern void *place_native_query(void *self, float px, float py, int sel, int bool_only);
+extern int crt_would_skip(void *inst);
 extern int fx_anim_repeat;
 
 enum {
@@ -341,7 +342,7 @@ typedef struct {
 	int is_enemy;
 } ActorContact;
 
-static int prepare_actor_contact(void *self, void *hit, int is_enemy, int verifying, ActorContact *out) {
+static int prepare_actor_contact(void *self, void *hit, int is_enemy, int verifying, double eps, ActorContact *out) {
 	if (!hit || (*g_managed_objects && (rd_u32(hit, 0x7c) & 0x200000u)))
 		return 0;
 	const void *vt = rd_ptr(hit, 0);
@@ -369,6 +370,9 @@ static int prepare_actor_contact(void *self, void *hit, int is_enemy, int verify
 		if (!fat || !wt || !is_real(fat) || !is_real(wt) || !isfinite(fat->v.d))
 			return 0;
 	}
+	if (verifying && (cmp_real(hsp->v.d, 0.0, eps) != 0 || cmp_real(vsp->v.d, 0.0, eps) != 0) &&
+			!crt_would_skip(self))
+		return 0; // SetHspeed/SetVspeed dirties self; subsequent slash query could update live R-tree without CRT skip
 	RV *existing_obj = peek_inst_var(self, var_obj_desc);
 	if (verifying && !existing_obj)
 		return 0; // verify skips first-contact ticks that would insert a new self.obj hash key
@@ -383,7 +387,7 @@ static int prepare_actor_contact(void *self, void *hit, int is_enemy, int verify
 	return 1;
 }
 
-static int players_ready_for_contact(void *self, int verifying) {
+static int players_ready_for_contact(void *self, int verifying, double eps) {
 	if (!obj_player_ptr)
 		return 0;
 	// Verify every active obj_player instance passes prepare_actor_contact (read-only, zero collision side effects)
@@ -395,7 +399,7 @@ static int players_ready_for_contact(void *self, int verifying) {
 		if (rd_u32(inst, 0x7c) & 0x100003u)
 			continue;
 		ActorContact tmp;
-		if (!prepare_actor_contact(self, inst, 0, verifying, &tmp))
+		if (!prepare_actor_contact(self, inst, 0, verifying, eps, &tmp))
 			return 0;
 	}
 	return 1;
@@ -521,8 +525,8 @@ static int run_native(void *self, void *other, RV **v, double fr, int verifying)
 				void *ehit = place_native_query(self, fx, fy, obj_enemy_id, 0);
 				if (ehit) {
 					ActorContact ec;
-					if (!prepare_actor_contact(self, ehit, 1, verifying, &ec) ||
-							!players_ready_for_contact(self, verifying)) {
+					if (!prepare_actor_contact(self, ehit, 1, verifying, eps, &ec) ||
+							!players_ready_for_contact(self, verifying, eps)) {
 						*v[V_DIR] = sv_dir; *v[V_DRAW_LAYER] = sv_dl;
 						*v[V_OFFSET] = sv_off; *v[V_VSP] = sv_vsp;
 						*v[V_HOFFSET] = sv_hoff; *v[V_HSP] = sv_hsp;
@@ -535,7 +539,7 @@ static int run_native(void *self, void *other, RV **v, double fr, int verifying)
 				void *phit = place_native_query(self, fx, fy, obj_player_id, 0);
 				if (phit) {
 					ActorContact pc;
-					if (!prepare_actor_contact(self, phit, 0, verifying, &pc)) {
+					if (!prepare_actor_contact(self, phit, 0, verifying, eps, &pc)) {
 						// Unreachable when ehit != NULL: players_ready_for_contact checked all active players
 						// and commit_actor_contact already wrote non-owning kind 15 to self.obj.
 						*v[V_DIR] = sv_dir; *v[V_DRAW_LAYER] = sv_dl;
