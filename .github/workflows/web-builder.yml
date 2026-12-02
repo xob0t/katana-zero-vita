@@ -100,6 +100,14 @@ jobs:
             tests/log_format_test.c -o log-format-test -lm
           ./log-format-test
 
+      - name: replay_store
+        # Fixed-pool LZ4 replay store & smoke recorder (roundtrip, high-density chunks, mixed 30/60 Hz bunker timing)
+        run: |
+          gcc -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iloader/loader -Iloader/loader/lz4 tests/replay_store_test.c loader/loader/lz4/lz4.c \
+            -o replay-store-test -lm
+          ./replay-store-test
+
   deploy:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build

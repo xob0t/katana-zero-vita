@@ -320,7 +320,7 @@ static int g_store_failed;
 
 /* Active playback state */
 static int g_playback_slot = 0;         /* 0 = current room, 1..11 = bunker slot */
-static int g_playback_c30_doubled = 0;  /* 1 when playing a 30 Hz bunker slot at 60 Hz */
+static int g_playback_use_60hz = 0;     /* 1 when mapping 60 Hz montage frames across per-frame c30 flags */
 static int g_last_bunker_cam_slot = -1; /* last bunker slot whose GML camera_x_all/y_all was populated */
 static int g_camera_arrays_populated = 0;
 
@@ -646,60 +646,57 @@ static int cached_sprite_n(void *self, void *other, int spr) {
 
 /* ---------------- GML 1D camera array population ---------------- */
 
-/* Build a 1D GML array of length `len` via F_ArrayCreate and fill it with doubles from slot's camera track.
- * If `double_c30` is set, exposes length `2 * raw_len` with entry k = raw[k/2]. */
-static gml_rvalue build_camera_gml_array(void *self, void *other, int slot, int is_y, int double_c30) {
+/* Build a 1D GML array of length `out_len` via F_ArrayCreate and fill it with doubles from slot's camera track.
+ * If `use_60hz` is set, expands only frames recorded with combat30 (c30=1 -> 2 entries, c30=0 -> 1 entry). */
+static gml_rvalue build_camera_gml_array(void *self, void *other, int slot, int is_y, int use_60hz) {
 	int raw_len = g_store->slots[slot].frame_count;
-	int out_len = double_c30 ? raw_len * 2 : raw_len;
+	int out_len = use_60hz ? g_store->slots[slot].frame_count_60hz : raw_len;
 	if (out_len <= 0)
 		out_len = 1;
 	gml_rvalue args[2] = { rv_real((double)out_len), rv_real(0.0) };
 	gml_rvalue arr = call_func(self, other, F_ARRAY_CREATE, 2, args);
 	if (!fn_array_lval || raw_len <= 0)
 		return arr;
+	int out_i = 0;
 	for (int f = 0; f < raw_len; f++) {
 		float cx = 0.0f, cy = 0.0f;
-		replay_store_get_camera(g_store, slot, f, &cx, &cy);
+		int is_c30 = 0;
+		replay_store_get_camera_and_c30(g_store, slot, f, &cx, &cy, &is_c30);
 		double val = is_y ? (double)cy : (double)cx;
-		if (double_c30) {
-			gml_rvalue *e0 = fn_array_lval(&arr, f * 2);
-			gml_rvalue *e1 = fn_array_lval(&arr, f * 2 + 1);
-			if (e0) { e0->val = val; e0->flags = 0; e0->kind = 0; }
-			if (e1) { e1->val = val; e1->flags = 0; e1->kind = 0; }
-		} else {
-			gml_rvalue *e = fn_array_lval(&arr, f);
+		int reps = (use_60hz && is_c30) ? 2 : 1;
+		for (int r = 0; r < reps && out_i < out_len; r++) {
+			gml_rvalue *e = fn_array_lval(&arr, out_i++);
 			if (e) { e->val = val; e->flags = 0; e->kind = 0; }
 		}
 	}
 	return arr;
 }
 
-static void populate_record_camera_arrays(void *self, void *other, int slot, int double_c30) {
+static void populate_record_camera_arrays(void *self, void *other, int slot, int use_60hz) {
 	int raw_len = g_store->slots[slot].frame_count;
-	int out_len = double_c30 ? raw_len * 2 : raw_len;
+	int out_len = use_60hz ? g_store->slots[slot].frame_count_60hz : raw_len;
 	if (fn_var_set_direct && g_vars[V_CAMERA_X] && g_vars[V_CAMERA_Y] && out_len > 0) {
 		/* Fill from highest index down to 0 so Variable_SetValue_Direct allocates once
 		 * and registers the runner's GC write barrier on self->camera_x / camera_y. */
 		int vid_x = g_vars[V_CAMERA_X][1];
 		int vid_y = g_vars[V_CAMERA_Y][1];
+		int out_i = out_len;
 		for (int f = raw_len - 1; f >= 0; f--) {
 			float cx = 0.0f, cy = 0.0f;
-			replay_store_get_camera(g_store, slot, f, &cx, &cy);
+			int is_c30 = 0;
+			replay_store_get_camera_and_c30(g_store, slot, f, &cx, &cy, &is_c30);
 			gml_rvalue rx = rv_real((double)cx);
 			gml_rvalue ry = rv_real((double)cy);
-			if (double_c30) {
-				fn_var_set_direct(self, vid_x, f * 2 + 1, &rx);
-				fn_var_set_direct(self, vid_x, f * 2, &rx);
-				fn_var_set_direct(self, vid_y, f * 2 + 1, &ry);
-				fn_var_set_direct(self, vid_y, f * 2, &ry);
-			} else {
-				fn_var_set_direct(self, vid_x, f, &rx);
-				fn_var_set_direct(self, vid_y, f, &ry);
+			int reps = (use_60hz && is_c30) ? 2 : 1;
+			for (int r = 0; r < reps && out_i > 0; r++) {
+				--out_i;
+				fn_var_set_direct(self, vid_x, out_i, &rx);
+				fn_var_set_direct(self, vid_y, out_i, &ry);
 			}
 		}
 	} else {
-		gml_rvalue cx_arr = build_camera_gml_array(self, other, slot, 0, double_c30);
-		gml_rvalue cy_arr = build_camera_gml_array(self, other, slot, 1, double_c30);
+		gml_rvalue cx_arr = build_camera_gml_array(self, other, slot, 0, use_60hz);
+		gml_rvalue cy_arr = build_camera_gml_array(self, other, slot, 1, use_60hz);
 		inst_set_rv(self, V_CAMERA_X, &cx_arr);
 		inst_set_rv(self, V_CAMERA_Y, &cy_arr);
 		rv_free(&cx_arr);
@@ -723,7 +720,7 @@ static void native_record_create(void *self, void *other) {
 		replay_store_reset_room(g_store);
 
 	g_playback_slot = 0;
-	g_playback_c30_doubled = 0;
+	g_playback_use_60hz = 0;
 	g_camera_arrays_populated = 0;
 
 	/* Exact scalar initializations of obj_record_Create_0 (without allocating 400 KB GML arrays) */
@@ -1083,10 +1080,7 @@ static void native_record_step2(void *self, void *other) {
 		cam_y = (float)(ry + inst_num(cam_inst, V_SHAKE_Y, 0.0));
 	}
 
-	if (c30_active)
-		g_store->slots[0].was_c30 = 1;
-
-	int fidx = replay_store_append_frame(g_store, frame_objs, n_objs, cam_x, cam_y);
+	int fidx = replay_store_append_frame(g_store, frame_objs, n_objs, cam_x, cam_y, c30_active ? 1 : 0);
 	if (fidx >= 0) {
 		int next_f = g_store->slots[0].frame_count;
 		inst_set_real(self, V_FRAME, (double)next_f);
@@ -1468,7 +1462,7 @@ static void native_record_draw(void *self, void *other) {
 
 			/* Populate GML camera_x / camera_y for obj_replay_controller_Other_15 */
 			if (!g_camera_arrays_populated)
-				populate_record_camera_arrays(self, other, g_playback_slot, g_playback_c30_doubled);
+				populate_record_camera_arrays(self, other, g_playback_slot, g_playback_use_60hz);
 
 			gml_rvalue ctrl_rv = rv_undef();
 			void *ctrl_inst = first_active_instance(OBJ_REPLAY_CONTROLLER);
@@ -1519,7 +1513,7 @@ static void native_record_draw(void *self, void *other) {
 
 		if (!no_footage) {
 			int slot = g_playback_slot;
-			int raw_f = g_playback_c30_doubled ? (pf / 2) : pf;
+			int raw_f = g_playback_use_60hz ? replay_store_map_60hz_frame(g_store, slot, pf) : pf;
 			int max_f = g_store->slots[slot].frame_count - 1;
 			if (max_f >= 0) {
 				if (raw_f < 0) raw_f = 0;
@@ -1698,9 +1692,9 @@ static void native_bunker_other10(void *self, void *other) {
 		return;
 	}
 
-	int was_c30 = g_store->slots[0].was_c30;
 	int saved_frames = replay_store_save_bunker_slot(g_store, lvl);
-	int eff_frames = was_c30 ? saved_frames * 2 : saved_frames;
+	int has_c30 = g_store->slots[lvl].has_c30;
+	int eff_frames = has_c30 ? g_store->slots[lvl].frame_count_60hz : saved_frames;
 
 	gml_rvalue len_rv = rv_real((double)eff_frames);
 	gml_rvalue zero_rv = rv_real(0.0);
@@ -1710,8 +1704,8 @@ static void native_bunker_other10(void *self, void *other) {
 	set_gml_array_slot(self, V_CAMERA_X_ALL, lvl, &zero_rv);
 	set_gml_array_slot(self, V_CAMERA_Y_ALL, lvl, &zero_rv);
 
-	debugPrintf("replay_native: saved bunker slot %d (%d frames%s, pool %.1f/%.1f KB)\n",
-		lvl, saved_frames, was_c30 ? ", 30Hz->60Hz" : "",
+	debugPrintf("replay_native: saved bunker slot %d (%d frames -> %d 60Hz, pool %.1f/%.1f KB)\n",
+		lvl, saved_frames, eff_frames,
 		g_store->bunker_pool_used / 1024.0f, g_store->pool_cap / 1024.0f);
 }
 
@@ -1731,9 +1725,9 @@ static void native_bunker_other4(void *self, void *other) {
 			set_gml_array_slot(self, V_CAMERA_X_ALL, g_last_bunker_cam_slot, &z);
 			set_gml_array_slot(self, V_CAMERA_Y_ALL, g_last_bunker_cam_slot, &z);
 		}
-		int dbl = g_store->slots[lvl].was_c30 && !c30_active;
-		gml_rvalue cx = build_camera_gml_array(self, other, lvl, 0, dbl);
-		gml_rvalue cy = build_camera_gml_array(self, other, lvl, 1, dbl);
+		int use_60hz = g_store->slots[lvl].has_c30 ? 1 : 0;
+		gml_rvalue cx = build_camera_gml_array(self, other, lvl, 0, use_60hz);
+		gml_rvalue cy = build_camera_gml_array(self, other, lvl, 1, use_60hz);
 		set_gml_array_slot(self, V_CAMERA_X_ALL, lvl, &cx);
 		set_gml_array_slot(self, V_CAMERA_Y_ALL, lvl, &cy);
 		rv_free(&cx);
@@ -1745,7 +1739,7 @@ static void native_bunker_other4(void *self, void *other) {
 
 		/* Bind active playback to native bunker slot `lvl` */
 		g_playback_slot = lvl;
-		g_playback_c30_doubled = dbl;
+		g_playback_use_60hz = use_60hz;
 		g_camera_arrays_populated = 1; /* orig_bunker_other4 already copied camera_x/y to obj_record */
 		return;
 	}

@@ -4,11 +4,14 @@
  * Compact fixed-pool replay frame store and smoke-cloud record store.
  * Pure C, zero per-frame heap allocations, host-testable (see tests/replay_store_test.c).
  *
- * Frame records are staged in a 60-frame uncompressed buffer; once a chunk fills (or is
+ * Frame records are staged in a 32-frame uncompressed buffer; once a chunk fills (or is
  * finalized for bunker slot saving), its fields are transposed into Structure-of-Arrays
  * (SoA) layout and LZ4-compressed into a single fixed 4 MB byte pool. A 2-chunk LRU cache
  * keeps sequential forward/reverse playback and slow-mo ghost reads at <= 1 decompress
- * per 60 frames (~0.1 ms/s on Vita).
+ * per 32 frames (~0.1 ms/s on Vita).
+ *
+ * Each frame also records whether combat30 (30 Hz) was active so mixed 30/60 Hz rooms
+ * expand only their 30 Hz frames onto the 60 Hz bunker montage timeline.
  *
  * Slot 0 is the active room. Slots 1..11 hold saved bunker rooms for obj_bunker_replaymaster
  * so the 11-room bunker montage shares the same fixed pool without touching the GML GC heap.
@@ -21,14 +24,17 @@
 #include <string.h>
 #include "lz4/lz4.h"
 
-#define REPLAY_CHUNK_FRAMES      60
+#define REPLAY_CHUNK_FRAMES      32
 #define REPLAY_MAX_FRAME_OBJS    256
-#define REPLAY_CHUNK_MAX_OBJS    8192
-#define REPLAY_MAX_CHUNKS        350   /* 350 * 60 = 21000 frames (> global.max_record_frames 20000) */
+#define REPLAY_CHUNK_MAX_OBJS    (REPLAY_CHUNK_FRAMES * REPLAY_MAX_FRAME_OBJS) /* 8192 */
+#define REPLAY_MAX_CHUNKS        640   /* 640 * 32 = 20480 frames (> global.max_record_frames 20000) */
 #define REPLAY_MAX_SLOTS         12    /* slot 0 = live room, slots 1..11 = bunker rooms */
 #define REPLAY_POOL_DEFAULT_SIZE (4 * 1024 * 1024)
 #define REPLAY_CACHE_SLOTS       2
 #define REPLAY_MAX_SMOKE         2048
+
+typedef char replay_chunk_capacity_assert[
+	(REPLAY_CHUNK_MAX_OBJS >= REPLAY_CHUNK_FRAMES * REPLAY_MAX_FRAME_OBJS) ? 1 : -1];
 
 /* Exact 7-tuple recorded by gml_Script_record_me: [type, x, y, dir, angle, sprite, anim] */
 typedef struct {
@@ -45,15 +51,21 @@ typedef struct {
 	uint32_t offset;      /* byte offset in pool */
 	uint32_t comp_size;   /* compressed bytes in pool */
 	uint32_t raw_size;    /* uncompressed SoA byte size */
+	uint32_t start60;     /* cumulative 60 Hz timeline offset of this chunk in the slot */
 	uint16_t n_frames;    /* 1..REPLAY_CHUNK_FRAMES */
 	uint16_t total_objs;  /* 0..REPLAY_CHUNK_MAX_OBJS */
+	uint16_t dur60;       /* sum of (frame_c30 ? 2 : 1) across this chunk's frames */
+	uint16_t pad;
 } replay_chunk_meta_t;
 
 typedef struct {
 	uint16_t n_frames;
 	uint16_t total_objs;
+	uint16_t dur60;
+	uint16_t pad;
 	uint16_t frame_counts[REPLAY_CHUNK_FRAMES];
 	uint16_t frame_starts[REPLAY_CHUNK_FRAMES];
+	uint8_t  frame_c30[REPLAY_CHUNK_FRAMES]; /* 1 = recorded at 30 Hz (combat30), 0 = 60 Hz */
 	float cam_x[REPLAY_CHUNK_FRAMES];
 	float cam_y[REPLAY_CHUNK_FRAMES];
 	replay_obj_t objs[REPLAY_CHUNK_MAX_OBJS];
@@ -77,9 +89,10 @@ typedef struct {
 
 typedef struct {
 	int frame_count;      /* total recorded frames in this slot */
+	int frame_count_60hz; /* total 60 Hz equivalent frames (sum of c30 ? 2 : 1) */
 	int n_chunks;         /* number of compressed chunks in pool */
 	int has_live_chunk;   /* 1 if active staging chunk belongs to this slot (slot 0 only) */
-	int was_c30;          /* 1 if recorded at 30 Hz (combat30 active) */
+	int has_c30;          /* 1 if any frame in this slot was recorded at 30 Hz (combat30) */
 	int full;             /* 1 if pool filled up while recording this slot */
 	uint32_t pool_bytes;  /* compressed bytes owned by this slot */
 	replay_chunk_meta_t chunks[REPLAY_MAX_CHUNKS];
@@ -121,7 +134,7 @@ typedef struct {
 
 static inline uint32_t replay_soa_size(uint16_t n_frames, uint16_t total_objs) {
 	return (uint32_t)sizeof(replay_soa_hdr_t)
-		+ (uint32_t)n_frames * (sizeof(uint16_t) + 2u * sizeof(float))
+		+ (uint32_t)n_frames * (sizeof(uint16_t) + sizeof(uint8_t) + 2u * sizeof(float))
 		+ (uint32_t)total_objs * (sizeof(uint16_t) + sizeof(int16_t) + 5u * sizeof(float));
 }
 
@@ -156,13 +169,15 @@ static inline void replay_store_reset_smoke(replay_store_t *s) {
 static inline void replay_store_reset_room(replay_store_t *s) {
 	replay_slot_t *sl = &s->slots[0];
 	sl->frame_count = 0;
+	sl->frame_count_60hz = 0;
 	sl->n_chunks = 0;
 	sl->has_live_chunk = 0;
-	sl->was_c30 = 0;
+	sl->has_c30 = 0;
 	sl->full = 0;
 	sl->pool_bytes = 0;
 	s->live.n_frames = 0;
 	s->live.total_objs = 0;
+	s->live.dur60 = 0;
 	s->live_chunk_idx = 0;
 	s->pool_used = s->bunker_pool_used;
 	s->smoke_count = 0;
@@ -176,6 +191,7 @@ static inline void replay_store_reset_all(replay_store_t *s) {
 	}
 	s->live.n_frames = 0;
 	s->live.total_objs = 0;
+	s->live.dur60 = 0;
 	s->live_chunk_idx = 0;
 	s->pool_used = 0;
 	s->bunker_pool_used = 0;
@@ -195,6 +211,7 @@ static inline uint32_t replay_pack_soa(const replay_chunk_buf_t *c, uint8_t *dst
 	uint32_t nf = c->n_frames;
 	uint32_t no = c->total_objs;
 	memcpy(p, c->frame_counts, nf * sizeof(uint16_t)); p += nf * sizeof(uint16_t);
+	memcpy(p, c->frame_c30, nf * sizeof(uint8_t));     p += nf * sizeof(uint8_t);
 	memcpy(p, c->cam_x, nf * sizeof(float));           p += nf * sizeof(float);
 	memcpy(p, c->cam_y, nf * sizeof(float));           p += nf * sizeof(float);
 
@@ -227,16 +244,21 @@ static inline int replay_unpack_soa(const uint8_t *src, uint32_t src_len, replay
 	c->total_objs = hdr.total_objs;
 
 	memcpy(c->frame_counts, p, nf * sizeof(uint16_t)); p += nf * sizeof(uint16_t);
+	memcpy(c->frame_c30, p, nf * sizeof(uint8_t));     p += nf * sizeof(uint8_t);
 	memcpy(c->cam_x, p, nf * sizeof(float));           p += nf * sizeof(float);
 	memcpy(c->cam_y, p, nf * sizeof(float));           p += nf * sizeof(float);
 
 	uint16_t acc = 0;
+	uint16_t dur60 = 0;
 	for (uint32_t f = 0; f < nf; f++) {
 		c->frame_starts[f] = acc;
 		acc = (uint16_t)(acc + c->frame_counts[f]);
+		c->frame_c30[f] = c->frame_c30[f] ? 1u : 0u;
+		dur60 = (uint16_t)(dur60 + (c->frame_c30[f] ? 2u : 1u));
 	}
 	if (acc != no)
 		return 0;
+	c->dur60 = dur60;
 
 	for (uint32_t i = 0; i < no; i++) { memcpy(&c->objs[i].type,   p, 2); p += 2; }
 	for (uint32_t i = 0; i < no; i++) { memcpy(&c->objs[i].sprite, p, 2); p += 2; }
@@ -283,8 +305,11 @@ static inline int replay_flush_live_chunk(replay_store_t *s) {
 	sl->chunks[idx].offset = s->pool_used;
 	sl->chunks[idx].comp_size = (uint32_t)comp;
 	sl->chunks[idx].raw_size = packed;
+	sl->chunks[idx].start60 = (idx == 0) ? 0u : (sl->chunks[idx - 1].start60 + sl->chunks[idx - 1].dur60);
 	sl->chunks[idx].n_frames = s->live.n_frames;
 	sl->chunks[idx].total_objs = s->live.total_objs;
+	sl->chunks[idx].dur60 = s->live.dur60;
+	sl->chunks[idx].pad = 0;
 
 	s->pool_used += (uint32_t)comp;
 	sl->pool_bytes += (uint32_t)comp;
@@ -294,14 +319,16 @@ static inline int replay_flush_live_chunk(replay_store_t *s) {
 
 	s->live.n_frames = 0;
 	s->live.total_objs = 0;
+	s->live.dur60 = 0;
 	s->live_chunk_idx = sl->n_chunks;
 	sl->has_live_chunk = 0;
 	return 1;
 }
 
-/* Append one recorded frame to slot 0. Returns the new frame index, or -1 if full/capped. */
+/* Append one recorded frame to slot 0. `is_c30` is nonzero if recorded while combat30 (30 Hz) was active.
+ * Returns the new frame index, or -1 if full/capped. */
 static inline int replay_store_append_frame(replay_store_t *s, const replay_obj_t *objs, int n_objs,
-                                            float cam_x, float cam_y) {
+                                            float cam_x, float cam_y, int is_c30) {
 	replay_slot_t *sl = &s->slots[0];
 	if (sl->full || sl->frame_count >= REPLAY_MAX_CHUNKS * REPLAY_CHUNK_FRAMES)
 		return -1;
@@ -312,17 +339,13 @@ static inline int replay_store_append_frame(replay_store_t *s, const replay_obj_
 		s->stat_obj_caps++;
 	}
 
-	/* If adding these objects would overflow the live chunk's object capacity, cap cleanly
-	 * to whatever fits (note: chunks must stay at REPLAY_CHUNK_FRAMES = 60 frames for O(1) seek). */
-	uint32_t space = REPLAY_CHUNK_MAX_OBJS > s->live.total_objs ? REPLAY_CHUNK_MAX_OBJS - s->live.total_objs : 0;
-	if ((uint32_t)n_objs > space) {
-		n_objs = (int)space;
-		s->stat_obj_caps++;
-	}
-
 	uint16_t lf = s->live.n_frames;
+	uint8_t c30_bit = is_c30 ? 1u : 0u;
+	uint16_t dur = c30_bit ? 2u : 1u;
+
 	s->live.frame_starts[lf] = s->live.total_objs;
 	s->live.frame_counts[lf] = (uint16_t)n_objs;
+	s->live.frame_c30[lf] = c30_bit;
 	s->live.cam_x[lf] = cam_x;
 	s->live.cam_y[lf] = cam_y;
 	if (n_objs > 0) {
@@ -330,12 +353,16 @@ static inline int replay_store_append_frame(replay_store_t *s, const replay_obj_
 		s->live.total_objs = (uint16_t)(s->live.total_objs + n_objs);
 	}
 	s->live.n_frames = (uint16_t)(lf + 1);
+	s->live.dur60 = (uint16_t)(s->live.dur60 + dur);
 	sl->has_live_chunk = 1;
+	sl->frame_count_60hz += (int)dur;
+	if (c30_bit)
+		sl->has_c30 = 1;
 
 	int frame_idx = sl->frame_count++;
 	if (s->live.n_frames == REPLAY_CHUNK_FRAMES) {
 		if (!replay_flush_live_chunk(s)) {
-			/* Keep the already-staged 60 frames readable in s->live, just mark full so
+			/* Keep the already-staged frames readable in s->live, just mark full so
 			 * no further frames are added. */
 			sl->has_live_chunk = 1;
 		}
@@ -344,9 +371,7 @@ static inline int replay_store_append_frame(replay_store_t *s, const replay_obj_
 }
 
 /* Save slot 0 (current room) into bunker slot `dst_slot` (1..REPLAY_MAX_SLOTS-1).
- * Flushes any partial live chunk into the pool and locks the pool watermark for bunker slots.
- * If dst_slot is overwritten (e.g. re-entering a bunker room after death), reclaims space
- * if it was the last saved slot; otherwise appends cleanly. */
+ * Flushes any partial live chunk into the pool and locks the pool watermark for bunker slots. */
 static inline int replay_store_save_bunker_slot(replay_store_t *s, int dst_slot) {
 	if (dst_slot < 1 || dst_slot >= REPLAY_MAX_SLOTS)
 		return 0;
@@ -355,8 +380,10 @@ static inline int replay_store_save_bunker_slot(replay_store_t *s, int dst_slot)
 		if (!replay_flush_live_chunk(s)) {
 			/* Pool full: keep whatever compressed chunks already succeeded */
 			s->slots[0].frame_count -= s->live.n_frames;
+			s->slots[0].frame_count_60hz -= s->live.dur60;
 			s->live.n_frames = 0;
 			s->live.total_objs = 0;
+			s->live.dur60 = 0;
 			s->slots[0].has_live_chunk = 0;
 		}
 	}
@@ -366,6 +393,7 @@ static inline int replay_store_save_bunker_slot(replay_store_t *s, int dst_slot)
 	/* Copy metadata to dst_slot and lock the pool bytes as bunker data */
 	*dst = *src;
 	dst->has_live_chunk = 0;
+	dst->has_c30 = (dst->frame_count_60hz > dst->frame_count) ? 1 : 0;
 	s->bunker_pool_used = s->pool_used;
 	replay_cache_invalidate_slot(s, dst_slot);
 	replay_cache_invalidate_slot(s, 0);
@@ -374,6 +402,7 @@ static inline int replay_store_save_bunker_slot(replay_store_t *s, int dst_slot)
 	memset(src, 0, sizeof(*src));
 	s->live.n_frames = 0;
 	s->live.total_objs = 0;
+	s->live.dur60 = 0;
 	s->live_chunk_idx = 0;
 	return dst->frame_count;
 }
@@ -455,7 +484,7 @@ static inline int replay_store_get_frame(replay_store_t *s, int slot, int frame_
 	return (int)c->frame_counts[lf];
 }
 
-/* Read just camera_x / camera_y for a frame (uses chunk cache, 1 decompress per 60 frames) */
+/* Read just camera_x / camera_y for a frame (uses chunk cache, 1 decompress per 32 frames) */
 static inline int replay_store_get_camera(replay_store_t *s, int slot, int frame_idx,
                                           float *out_cam_x, float *out_cam_y) {
 	int lf = 0;
@@ -465,6 +494,86 @@ static inline int replay_store_get_camera(replay_store_t *s, int slot, int frame
 	if (out_cam_x) *out_cam_x = c->cam_x[lf];
 	if (out_cam_y) *out_cam_y = c->cam_y[lf];
 	return 1;
+}
+
+/* Read camera_x, camera_y, and per-frame combat30 flag (0=60 Hz, 1=30 Hz) */
+static inline int replay_store_get_camera_and_c30(replay_store_t *s, int slot, int frame_idx,
+                                                  float *out_cam_x, float *out_cam_y, int *out_c30) {
+	int lf = 0;
+	const replay_chunk_buf_t *c = replay_store_get_chunk(s, slot, frame_idx, &lf);
+	if (!c)
+		return 0;
+	if (out_cam_x) *out_cam_x = c->cam_x[lf];
+	if (out_cam_y) *out_cam_y = c->cam_y[lf];
+	if (out_c30) *out_c30 = (int)c->frame_c30[lf];
+	return 1;
+}
+
+/* Map a 60 Hz montage timeline frame index `frame60` (0..frame_count_60hz-1) to the exact
+ * stored frame index (0..frame_count-1), expanding only frames recorded with combat30 active. */
+static inline int replay_store_map_60hz_frame(replay_store_t *s, int slot, int frame60) {
+	if (slot < 0 || slot >= REPLAY_MAX_SLOTS)
+		return 0;
+	const replay_slot_t *sl = &s->slots[slot];
+	if (sl->frame_count <= 0)
+		return 0;
+	if (frame60 <= 0)
+		return 0;
+	if (!sl->has_c30)
+		return frame60 < sl->frame_count ? frame60 : sl->frame_count - 1;
+	if (frame60 >= sl->frame_count_60hz)
+		return sl->frame_count - 1;
+
+	uint32_t target = (uint32_t)frame60;
+	/* Check slot 0's live uncompressed staging chunk first if target falls in it */
+	if (slot == 0 && sl->has_live_chunk && s->live.n_frames > 0) {
+		uint32_t live_start = sl->n_chunks > 0
+			? (sl->chunks[sl->n_chunks - 1].start60 + sl->chunks[sl->n_chunks - 1].dur60)
+			: 0u;
+		if (target >= live_start) {
+			uint32_t rel = target - live_start;
+			uint32_t acc = 0;
+			for (uint16_t f = 0; f < s->live.n_frames; f++) {
+				uint32_t d = s->live.frame_c30[f] ? 2u : 1u;
+				if (rel < acc + d)
+					return s->live_chunk_idx * REPLAY_CHUNK_FRAMES + (int)f;
+				acc += d;
+			}
+			return sl->frame_count - 1;
+		}
+	}
+
+	if (sl->n_chunks <= 0)
+		return sl->frame_count - 1;
+
+	/* Binary search compressed chunks by [start60, start60 + dur60) */
+	int lo = 0, hi = sl->n_chunks - 1, cidx = sl->n_chunks - 1;
+	while (lo <= hi) {
+		int mid = lo + (hi - lo) / 2;
+		uint32_t st = sl->chunks[mid].start60;
+		uint32_t en = st + sl->chunks[mid].dur60;
+		if (target < st) {
+			hi = mid - 1;
+		} else if (target >= en) {
+			lo = mid + 1;
+		} else {
+			cidx = mid;
+			break;
+		}
+	}
+
+	const replay_chunk_buf_t *c = replay_store_get_chunk(s, slot, cidx * REPLAY_CHUNK_FRAMES, NULL);
+	if (!c)
+		return sl->frame_count - 1;
+	uint32_t rel = target - sl->chunks[cidx].start60;
+	uint32_t acc = 0;
+	for (uint16_t f = 0; f < c->n_frames; f++) {
+		uint32_t d = c->frame_c30[f] ? 2u : 1u;
+		if (rel < acc + d)
+			return cidx * REPLAY_CHUNK_FRAMES + (int)f;
+		acc += d;
+	}
+	return cidx * REPLAY_CHUNK_FRAMES + (int)c->n_frames - 1;
 }
 
 /* Smoke cloud helpers (matching obj_smokecloud_Step_1 and obj_recordsmoke_Draw_0) */
