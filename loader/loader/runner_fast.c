@@ -75,6 +75,7 @@
 
 typedef struct { double v; uint32_t flags, kind; } RV;
 typedef void ABI (*perform_fn)(void *self, void *other, int type, int number);
+typedef void ABI (*inherited_fn)(void *self, void *other);
 typedef void *ABI (*get_event_fn)(void *object, int type, int number);
 typedef int ABI (*has_event_fn)(void *object, int type, int number);
 typedef void ABI (*execute_fn)(void *event, void *self, void *other);
@@ -105,6 +106,7 @@ enum {
 };
 
 static perform_fn orig_perform;
+static inherited_fn orig_inherited;
 static get_event_fn get_event;
 static has_event_fn orig_has;
 static execute_fn event_execute;
@@ -135,12 +137,12 @@ int rf_verify, rf_ab_dispatch, rf_ab_move, rf_ab_anim, rf_prof;
 static int rf_ab_draw, rf_ab_step, rf_draw_fault;
 static uint32_t rf_move_us, rf_anim_us, rf_move_frames, rf_anim_calls;
 static uint32_t rf_draw_us, rf_draw_calls, rf_drawinst_us, rf_drawinst_calls, rf_step_us, rf_step_calls;
-static int disp_on, move_on, anim_on, draw_on, draw_inst_on, step_on, bypass_ok; // installed
+static int disp_on, inherited_on, move_on, anim_on, draw_on, draw_inst_on, step_on, bypass_ok; // installed
 int runner_fast_anim_on;                   // combat30.c: the native animation runs twice at 30 ticks/s
 static volatile int disp_off, move_off, anim_off, draw_off, step_off; // A/B windows
 static int anim_checked;                  // sprite lookup self-check: 0 not yet, 1 passed, -1 failed
 
-unsigned rf_disp_fast, rf_disp_none, rf_disp_slow, rf_disp_fallback, rf_has_hit, rf_has_miss;
+unsigned rf_disp_fast, rf_disp_none, rf_disp_slow, rf_disp_fallback, rf_disp_inherited, rf_has_hit, rf_has_miss;
 unsigned rf_move_skip, rf_move_setpos, rf_move_full, rf_move_orig;
 unsigned rf_anim_native, rf_anim_fallback;
 static unsigned rf_draw_skip_empty, rf_draw_skip_none, rf_draw_layers_skip, rf_draw_layers_walk,
@@ -196,6 +198,7 @@ typedef struct {
 
 static ev_slot ev_cache[EV_SLOTS];
 static has_slot has_cache[HAS_SLOTS];
+static int32_t parent_cache[OBJ_TABLE_MAX]; // 0 uncached, 1 missing obj, 2 parent==-1, >=3 parent_id+3
 static rf_draw0_slot draw0_table[OBJ_TABLE_MAX];
 static rf_draw_list draw_lists[DRAW_LIST_MAX];
 static rf_step_list step_lists[3];
@@ -206,6 +209,7 @@ static inline void cache_check_room(void) {
 	if (room != cache_room) {
 		memset(ev_cache, 0, sizeof(ev_cache));
 		memset(has_cache, 0, sizeof(has_cache));
+		memset(parent_cache, 0, sizeof(parent_cache));
 		memset(draw0_table, 0, sizeof(draw0_table));
 		for (int i = 0; i < DRAW_LIST_MAX; i++)
 			draw_lists[i].valid = 0;
@@ -260,32 +264,19 @@ static inline void *event_lookup(int index, int type, int number) {
 
 // --- 1. dispatch ---
 
-static void ABI fast_perform(char *self, char *other, int type, int number) {
-	if (disp_off) {
-		orig_perform(self, other, type, number);
-		return;
-	}
-	if (!self)
-		return;
-	cache_check_room();
-	int index = I32(self, 0x84);
+static inline int fast_perform_index(char *self, char *other, int index, int type, int number) {
 	if (I32(self, 0x50) != 1 || !*run_room || *new_room != -1 || type == 12 || (unsigned)type > 15 ||
 			(unsigned)number > 255 || (unsigned)index >= (1u << 19)) {
-		rf_disp_fallback++;
-		orig_perform(self, other, type, number);
-		return;
+		return 0;
 	}
 	void **event = event_lookup(index, type, number);
 	if (!event) {
 		rf_disp_none++;
-		return;
+		return 1;
 	}
 	int d = *depth;
-	if (d >= 0x20) {
-		rf_disp_fallback++;
-		orig_perform(self, other, type, number);
-		return;
-	}
+	if (d >= 0x20)
+		return 0;
 	*depth = d + 1;
 	int saved_object = *cur_object, saved_type = *cur_type, saved_number = *cur_number;
 	*cur_type = type;
@@ -317,6 +308,79 @@ static void ABI fast_perform(char *self, char *other, int type, int number) {
 	*cur_object = saved_object;
 	*cur_number = saved_number;
 	*depth = *depth - 1;
+	return 1;
+}
+
+static void ABI fast_perform(char *self, char *other, int type, int number) {
+	if (disp_off) {
+		orig_perform(self, other, type, number);
+		return;
+	}
+	if (!self)
+		return;
+	cache_check_room();
+	if (!fast_perform_index(self, other, I32(self, 0x84), type, number)) {
+		rf_disp_fallback++;
+		orig_perform(self, other, type, number);
+	}
+}
+
+static void ABI fast_inherited(char *self, char *other) {
+	if (disp_off || !self) {
+		orig_inherited(self, other);
+		return;
+	}
+	cache_check_room();
+	int obj_id = *cur_object;
+	int type = *cur_type;
+	int number = *cur_number;
+	if ((unsigned)obj_id >= OBJ_TABLE_MAX) {
+		rf_disp_fallback++;
+		orig_inherited(self, other);
+		return;
+	}
+	int32_t p = parent_cache[obj_id];
+	if (!p) {
+		void *obj = object_by_index(obj_id);
+		if (!obj) {
+			p = 1;
+		} else {
+			int32_t pid = I32(obj, 0x5c);
+			p = pid < 0 ? 2 : (pid + 3);
+		}
+		parent_cache[obj_id] = p;
+	} else if (rf_verify) {
+		void *obj = object_by_index(obj_id);
+		int32_t fresh = !obj ? 1 : (I32(obj, 0x5c) < 0 ? 2 : (I32(obj, 0x5c) + 3));
+		rf_v_event++;
+		if (p != fresh) {
+			rf_v_event_bad++;
+			if (!rf_v_first_bad_line)
+				rf_v_first_bad_line = __LINE__;
+		}
+	}
+	if (p == 1) {
+		rf_disp_fallback++;
+		orig_inherited(self, other);
+		return;
+	}
+	if (p == 2) {
+		// Parent is -1: Perform_Event_Object checks self->kind==1, Run_Room, New_Room then looks up -1 -> NULL.
+		if (I32(self, 0x50) != 1 || !*run_room || *new_room != -1) {
+			rf_disp_fallback++;
+			orig_inherited(self, other);
+			return;
+		}
+		rf_disp_inherited++;
+		rf_disp_none++;
+		return;
+	}
+	if (!fast_perform_index(self, other, p - 3, type, number)) {
+		rf_disp_fallback++;
+		orig_inherited(self, other);
+		return;
+	}
+	rf_disp_inherited++;
 }
 
 static int ABI fast_has(void *object, int type, int number) {
@@ -1409,6 +1473,7 @@ typedef struct { const char *name; uint32_t elf, w0, w1; uintptr_t addr; uintptr
 // The runner functions dispatch bypasses: they must be the 1.1.10 code and not hooked by anyone
 static helper bypassed[] = {
 	{"_Z13Perform_EventP9CInstanceS0_ii", 0xf363f8, 0xe92d4df0, 0xe28db018, 0},
+	{"_Z20Perform_Event_ObjectP9CInstanceS0_iii", 0xf3631c, 0xe92d4df0, 0xe28db018, 0},
 	{"_Z26Perform_Event_Object_ASyncP9CInstanceS0_iii", 0xf361c8, 0xe92d4ff0, 0xe28db01c, 0},
 	{"_ZN9CObjectGM17GetEventRecursiveEii", 0xd447e8, 0xe92d4ff0, 0xe28db01c, 0},
 	{"_ZN9CObjectGM17HasEventRecursiveEii", 0xd448d4, 0xe92d4ff0, 0xe28db01c, 0},
@@ -1542,6 +1607,9 @@ void runner_fast_install(void) {
 				{0xef0374, VENEER_PERFORM, 0},
 				{0xf7af88, VENEER_PERFORM, 0},   // HandleInstanceMovement, path end
 				{0xf7bfc0, VENEER_PERFORM, 0},   // Instance_Animate, animation end (tail call)
+				{0xdfe968, VENEER_PERFORM, 0},   // YYGML_event_user (tail call, leaves entry intact)
+				{0xdfe99c, VENEER_PERFORM, 0},   // F_EventUser (tail call)
+				{0xdfe8d0, VENEER_PERFORM, 0},   // YYGML_event_perform (tail call)
 			};
 			int patched = 0;
 			for (unsigned i = 0; i < sizeof(sites) / sizeof(sites[0]); i++) {
@@ -1552,9 +1620,13 @@ void runner_fast_install(void) {
 				else
 					debugPrintf("runner fast paths: call site 0x%08X not patched\n", sites[i].site);
 			}
-			disp_on = patched > 0;
-			debugPrintf("runner fast paths: dispatch %s (%d of %u call sites)\n", disp_on ? "installed" : "NOT installed",
-				patched, (unsigned)(sizeof(sites) / sizeof(sites[0])));
+			uintptr_t inh = SYM("_Z21YYGML_event_inheritedP9CInstanceS0_");
+			if (inh && inh == bias + 0xdfe758)
+				inherited_on = (orig_inherited = (inherited_fn)entry_hook(inh, fast_inherited)) != NULL;
+			disp_on = patched > 0 || inherited_on;
+			debugPrintf("runner fast paths: dispatch %s (%d of %u call sites, inherited %s)\n",
+				disp_on ? "installed" : "NOT installed",
+				patched, (unsigned)(sizeof(sites) / sizeof(sites[0])), inherited_on ? "ok" : "no");
 		}
 	}
 	if (!exp_flag("rfmove0")) {
@@ -1612,10 +1684,10 @@ void runner_fast_report(int frames) {
 		}
 	}
 	float f = (float)frames;
-	debugPrintf("[RUNNERFAST] dispatch: fast %.1f, runner %.1f, no event %.1f, fallback %.1f; has-event hit %.1f miss "
+	debugPrintf("[RUNNERFAST] dispatch: fast %.1f (inh %.1f), runner %.1f, no event %.1f, fallback %.1f; has-event hit %.1f miss "
 		"%.1f | move: skipped %.1f, setpos %.1f, full %.1f, original %.1f | anim: native %.1f, fallback %.1f (per frame) | "
 		"A/B dispatch %s move %s anim %s draw %s step %s\n",
-		rf_disp_fast / f, rf_disp_slow / f, rf_disp_none / f, rf_disp_fallback / f, rf_has_hit / f, rf_has_miss / f,
+		rf_disp_fast / f, rf_disp_inherited / f, rf_disp_slow / f, rf_disp_none / f, rf_disp_fallback / f, rf_has_hit / f, rf_has_miss / f,
 		rf_move_skip / f, rf_move_setpos / f, rf_move_full / f, rf_move_orig / f, rf_anim_native / f,
 		rf_anim_fallback / f,
 		!disp_on ? "-" : disp_off ? "off" : "on", !move_on ? "-" : move_off ? "off" : "on",
@@ -1641,7 +1713,7 @@ void runner_fast_report(int frames) {
 	}
 	if (rf_v_first_bad_line)
 		debugPrintf("[RUNNERFAST] first mismatch: runner_fast.c:%u\n", rf_v_first_bad_line);
-	rf_disp_fast = rf_disp_slow = rf_disp_none = rf_disp_fallback = rf_has_hit = rf_has_miss = 0;
+	rf_disp_fast = rf_disp_inherited = rf_disp_slow = rf_disp_none = rf_disp_fallback = rf_has_hit = rf_has_miss = 0;
 	rf_move_skip = rf_move_setpos = rf_move_full = rf_move_orig = 0;
 	rf_anim_native = rf_anim_fallback = 0;
 	rf_draw_skip_empty = rf_draw_skip_none = rf_draw_layers_skip = rf_draw_layers_walk = 0;
