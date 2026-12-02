@@ -167,6 +167,7 @@ Files are in `loader/loader/`. "Exact" means bit-identical game state and draws,
 | `controller_check_pressed_ext` | `input_native.c` | none | `exp_inputnative0` | | Exact native |
 | `controller_check_pressed` | `pressed_native.c` | none | `exp_pressednative0` | `exp_pressedverify`, `exp_pressedfault` (negative control), `exp_pressedab` | Exact native |
 | `controller_check` | `held_native.c` | none | `exp_heldnative0` | `exp_heldverify`, `exp_heldab` | Exact native |
+| `draw_control` (with inlined `get_face_button_sprite`) | `draw_control_native.c` | none | `exp_drawctrl0` | `exp_drawctrlverify`, `exp_drawctrlfault` (negative control), `exp_drawctrlab` | Exact native |
 | On-screen touch controls hidden, yes/no prompt preselection | `katana.c`, `katana_menu.c` | none | `exp_touchui`; `exp_btnnodraw0` (buttons drawn with colour writes off instead) | | Port UI |
 | Touch controls off: their per-frame events stop, the rest values kept | `touch_controls.c`, `main.c` | `touchControls` | `touchControls=1` | `exp_touchverify`, `exp_touchab` | Visible (no controls); exact for what other code reads |
 | Options menu without CONTROLS, the touch controls' page | `katana_menu.c` | `touchControls` (only with 0) | `exp_touchmenu0` | | Port UI |

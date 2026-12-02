@@ -8,6 +8,7 @@ set(EXACT_SOURCES
   loader/cone_shadow.c
   loader/crt_native.c
   loader/dossier_native.c
+  loader/draw_control_native.c
   loader/ember_draw.c
   loader/exists_native.c
   loader/explosion_lite.c

@@ -535,6 +535,8 @@ void katana_prof_report(int frames) {
 			light_array_fast_report(frames);
 			extern void light_array_sorted_report(int frames);
 			light_array_sorted_report(frames);
+			extern void draw_control_report(int frames);
+			draw_control_report(frames);
 		}
 		extern unsigned shadow_native_fast, shadow_native_slow, shadow_native_rows;
 		if (shadow_native_fast || shadow_native_slow)

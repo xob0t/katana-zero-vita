@@ -1326,6 +1326,11 @@ static void patch_performance() {
 		extern void light_array_sorted_install(void);
 		light_array_sorted_install();
 	}
+	// draw_control native with inlined get_face_button_sprite (exact; draw_control_native.c): cuts obj_hud Draw_0.
+	{
+		extern void draw_control_install(void);
+		draw_control_install();
+	}
 	// The player's afterimage trails tint themselves from nearby lights: far lights skipped, the tint drawn natively
 	// (exact; trail_lights.c). club_7 while running: 1.9 -> 0.8 ms per frame.
 	if (!exp_flag("traillights0")) {
