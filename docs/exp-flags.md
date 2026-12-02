@@ -5,7 +5,7 @@ hand. `tests/test_exp_flags.py` fails when it is out of date. What each switch d
 [DEVELOPING.md](DEVELOPING.md#feature-map) (every switch must be named there) and the owning file's header
 comment. Kinds are guessed from the name.
 
-381 switches.
+384 switches.
 
 | Switch | Owner | Also read in | Kind |
 |---|---|---|---|
@@ -256,6 +256,9 @@ comment. Kinds are guessed from the name.
 | `exp_psychlazyverify` | `psych_fix.c` |  | verify |
 | `exp_psychpetal0` | `psych_fix.c` |  | off-switch |
 | `exp_psychpetalfault` | `psych_petal.c` |  | negative control |
+| `exp_psychpetalstep0` | `psych_petal.c` |  | off-switch |
+| `exp_psychpetalstepfault` | `psych_petal.c` |  | negative control |
+| `exp_psychpetalstepverify` | `psych_petal.c` |  | verify |
 | `exp_psychpetalverify` | `psych_petal.c` |  | verify |
 | `exp_psychpool0` | `psych_fix.c` |  | off-switch |
 | `exp_psychres` | `psych_fix.c` |  | other |
