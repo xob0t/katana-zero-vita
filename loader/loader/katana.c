@@ -769,6 +769,10 @@ void katana_late_install(void) {
 	// callers (after cloth_instance_exists / instance_exists_no_trackers) and direct symbol callers use it.
 	extern void exists_native_install(void);
 	exists_native_install();
+	// Exact native YYGML_NewWithIterator / Ex / DeleteWithIterator (with_native.c): O(1) object cache,
+	// zero-alloc fast path for empty/single-instance with-loops, and bitmask slab pool for multi-instance loops.
+	extern void with_native_install(void);
+	with_native_install();
 	// Runner per-instance fast paths (runner_fast.c, exact): event dispatch through cached CEvents, instance movement
 	// and animation. exp_runnerfast0 / exp_rfdispatch0 / exp_rfmove0 / exp_rfanim0: off.
 	extern void runner_fast_install(void);

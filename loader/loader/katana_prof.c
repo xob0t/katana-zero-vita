@@ -1000,6 +1000,8 @@ void katana_prof_report(int frames) {
 	gc_idle_report(frames);
 	extern void exists_native_report(int frames);
 	exists_native_report(frames);
+	extern void with_native_report(int frames);
+	with_native_report(frames);
 	extern void hazard_native_report(int frames);
 	hazard_native_report(frames);
 	extern void place_native_report(int frames);

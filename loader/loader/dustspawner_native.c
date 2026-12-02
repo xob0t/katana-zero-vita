@@ -111,10 +111,18 @@ static Helper helpers[NHELPERS]={
  {"_ZN7CSprite4DrawEffffffjf",0xd615b0,0xe92d4ff0,0xe28db01c,0,NULL},
  {"_Z23Command_InstanceNearestffi",0xf65818,0xe92d4830,0xe28db008,0,NULL}
 };
+#ifndef DUSTSPAWNER_TEST
+extern int with_native_known_hook(uintptr_t addr, uint32_t w0, uint32_t w1);
+#endif
 static int helpers_ok(void) {
  for(int i=0;i<NHELPERS;++i) {
   Helper *h=helpers+i;
-  REQUIRE(word((void *)h->address,0)==h->a&&word((void *)h->address,4)==h->b,HELPER);
+  uint32_t w0=word((void *)h->address,0), w1=word((void *)h->address,4);
+  int match=(w0==h->a&&w1==h->b);
+#ifndef DUSTSPAWNER_TEST
+  if(!match) match=with_native_known_hook(h->address,w0,w1);
+#endif
+  REQUIRE(match,HELPER);
   REQUIRE(!h->got||*h->got==h->address,HELPER);
  }
  return 1;

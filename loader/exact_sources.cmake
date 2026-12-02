@@ -44,6 +44,7 @@ set(EXACT_SOURCES
   loader/virtual_capture.c
   loader/visibility_native.c
   loader/wavy_native.c
+  loader/with_native.c
 )
 set_source_files_properties(${EXACT_SOURCES} PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 
