@@ -9,7 +9,7 @@ on:
     tags: ['v*']
   pull_request:
     paths: ['loader/**', 'patches/**', 'scripts/**', 'web/**', 'tests/**', 'docs/**', 'livearea/template.xml',
-            'build.py', 'pyproject.toml', 'uv.lock', '.github/workflows/web-builder.yml']
+            'trophies.lock', 'build.py', 'pyproject.toml', 'uv.lock', '.github/workflows/web-builder.yml']
   workflow_dispatch:
 
 permissions:
@@ -57,10 +57,13 @@ jobs:
           mkdir -p site/web/base site/scripts site/livearea
           cp -r web/. site/web/
           cp scripts/prepare_apk.py scripts/patch_plt_calls.py scripts/vita_glyphs.py scripts/extract_art.py \
-             scripts/make_livearea.py site/scripts/
+             scripts/make_livearea.py scripts/make_trophies.py site/scripts/
           cp livearea/template.xml site/livearea/
           cp build/app/eboot.bin site/web/base/eboot.bin
           cp build/app/KatanaZero.vpk_param.sfo site/web/base/param.sfo
+          uv run --locked python scripts/make_trophies.py meta \
+            --out site/web/base/trophies.json \
+            --icons-zip site/web/base/trophy_icons.zip
           git describe --tags --always > site/web/base/version.txt
           printf '<!doctype html><meta http-equiv="refresh" content="0; url=web/">\n' > site/index.html
           touch site/.nojekyll

@@ -8,7 +8,9 @@ release (1.1.10). No game files are included: you need your own APK.
 The [web builder](https://xob0t.github.io/katana-zero-vita/web/) turns your APK into an installable VPK in about a
 minute. Nothing to install on your computer, and your APK isn't uploaded anywhere.
 
-1. Install kubridge, FdFix and `libshacccg.suprx` on the Vita.
+1. Install kubridge, FdFix and `libshacccg.suprx` on the Vita. For PS Vita trophies on retail firmware, also install
+   [NoTrpDrm](https://github.com/Rinnegatamante/NoTrpDrm) under `*main` in `ur0:tai/config.txt` (optional; without it
+   the game still runs with trophies disabled — see [docs/trophies.md](docs/trophies.md)).
 2. Open the web builder, drop in the Katana ZERO APK (Netflix Android release, version 1.1.10) and save the
    `KatanaZero.vpk` it makes. An APK bundle works too (APKMirror's `.apkm`, `.xapk` or `.apks`) if it includes the
    armeabi-v7a split.

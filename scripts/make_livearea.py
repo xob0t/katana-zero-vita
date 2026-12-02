@@ -95,6 +95,15 @@ def place(canvas, img, cx, cy, width):
     canvas.alpha_composite(img, (int(cx - img.width / 2), int(cy - img.height / 2)))
 
 
+def trophy_icon0_image(game, logo=None):
+    """320x176 RGBA banner for the PS Vita Trophies app (ICON0.PNG in TROPHY.TRP)."""
+    if logo is None:
+        logo = game_logo(game)
+    img = game_background(game, 320, 176)
+    place(img, logo, 160, 88, 240)
+    return img.convert("RGBA")
+
+
 def game_art(apk, out=None, *, log=print):
     out = out or OUT
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -112,6 +121,7 @@ def game_art(apk, out=None, *, log=print):
         if logo_at:
             place(img, logo, *logo_at)
         img.convert("RGB").convert("P", palette=Image.ADAPTIVE, colors=256).save(os.path.join(out, name), optimize=True)
+    trophy_icon0_image(game, logo).save(os.path.join(out, "trophy_icon0.png"), format="PNG")
     log(f"LiveArea art written to {os.path.normpath(out)}")
 
 

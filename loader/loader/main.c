@@ -265,6 +265,8 @@ void loadConfig(const char *game) {
 			else if (strcmp("replays", buffer) == 0 && value >= 0 && value <= 2) replays = value;
 			// asyncSave: 1 checkpoints and options are written by a background thread (default), 0 on the game thread
 			else if (strcmp("asyncSave", buffer) == 0) { extern int asyncsave_cfg; asyncsave_cfg = value; }
+			// trophies: 1 PS Vita trophies enabled (default), 0 disabled
+			else if (strcmp("trophies", buffer) == 0) { extern int trophies_cfg; trophies_cfg = value; }
 			else if (strcmp("rain", buffer) == 0 && value >= 0 && value <= 2) rain_level = value;
 			else if (strcmp("ropeLights", buffer) == 0) rope_lights = value;
 			// touchControls: 0 no touch controls (default), 1 touch works but the controls aren't drawn, 2 drawn
@@ -3589,6 +3591,8 @@ void ReleasePrimitiveArrayCritical(void *env, void *arr, void *carray, int mode)
 
 static void game_end()
 {
+	extern void katana_trophies_term(void);
+	katana_trophies_term();
 	asyncsave_flush(3000, "game_end");
 	if (voidstranger_hack) {
 		void (*Run_EndGame) () = (void *)so_symbol(&yoyoloader_mod, "_Z11Run_EndGamev");
@@ -3982,10 +3986,15 @@ void *pthread_main(void *arg) {
 	extern void first_launch_prepare(void);
 	first_launch_prepare();
 	boot_mark("first_launch_prepare");
-	if (maximizeMem)
+	extern int katana_trophies_needs_cdlg(void);
+	int keep_cdlg = katana_trophies_needs_cdlg();
+	if (maximizeMem && !keep_cdlg)
 		vglInitWithCustomThreshold(0, SCREEN_W, SCREEN_H, MEMORY_VITAGL_THRESHOLD_MB * 1024 * 1024, 0, 0, 0, SCE_GXM_MULTISAMPLE_NONE);
-	else
+	else {
+		if (maximizeMem && keep_cdlg)
+			debugPrintf("KTNZ_TROPHY keeping Common Dialog pool (ignoring maximizeMem=1 while trophies=1)\n");
 		vglInitExtended(0, SCREEN_W, SCREEN_H, MEMORY_VITAGL_THRESHOLD_MB * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE);
+	}
 	vgl_booted = 1;
 	boot_mark("vglInit");
 	if (debugMode) {
@@ -4022,7 +4031,9 @@ void *pthread_main(void *arg) {
 	patch_gamepad(game_name);
 	// Before the runner starts: recover a save whose commit a crash interrupted, start the background save writer
 	asyncsave_init(data_path, WORKER_THREAD_CPU_MASK);
-	boot_mark("patch_gamepad + asyncsave_init");
+	extern void katana_trophies_init(int cpu_mask);
+	katana_trophies_init(WORKER_THREAD_CPU_MASK);
+	boot_mark("patch_gamepad + asyncsave_init + trophies");
 	patch_netflix();
 	patch_katana();
 	boot_mark("patch_netflix + patch_katana");

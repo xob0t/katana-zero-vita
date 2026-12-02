@@ -539,6 +539,8 @@ def main(argv=None):
         if missing:
             log("making the LiveArea art")
             run([sys.executable, ROOT / "scripts" / "make_livearea.py", args.apk])
+        log("building trophy pack")
+        run([sys.executable, ROOT / "scripts" / "make_trophies.py", "build"])
         built = build_targets(sdk, args.jobs, env)
 
         if args.game_apk:
