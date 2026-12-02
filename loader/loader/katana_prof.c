@@ -936,6 +936,8 @@ void katana_prof_report(int frames) {
 		extern unsigned collision_fast_hits, collision_fallback_hits;
 		if (collision_fast_hits || collision_fallback_hits)
 			debugPrintf("[BBOX] fast %u fallback %u\n", collision_fast_hits, collision_fallback_hits);
+		extern void collision_native_report(int frames);
+		collision_native_report(frames);
 	}
 	katana_cloth_report(frames);
 	extern void fx_rate_report(int frames);

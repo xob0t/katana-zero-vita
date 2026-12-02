@@ -116,7 +116,7 @@ Files are in `loader/loader/`. "Exact" means bit-identical game state and draws,
 |---|---|---|---|---|---|
 | Cloth at 30 Hz, paused far from view | `katana.c` | none | `exp_clothall` (no pausing; 30 Hz stays) | | Visible, not in changes.md |
 | Rope solver native | `rope_fast.c` | none | `exp_ropefast0` | | Exact native |
-| Bounding-box fast path | `collision_native.c` | none | `exp_nativebbox0` | | Exact native |
+| Bounding-box fast path (unit and arbitrary scale at `image_angle == 0`) | `collision_native.c` | none | `exp_nativebbox0`; `exp_colscale0` (unit scale only) | `exp_colscaleverify`, `exp_colscalefault` (negative control), `exp_colscaleab` | Exact native |
 | Runner per-instance work: event dispatch through cached events, movement of instances that don't move skipped, `Instance_Animate` native, `ExecuteDrawEvent` pass/layer-skipping + `DrawLayerInstanceElement` direct table, `HandleStep` cached object list | `runner_fast.c` | none | `exp_runnerfast0`; `exp_rfdispatch0`, `exp_rfmove0`, `exp_rfanim0`, `exp_rfdraw0`, `exp_rfstep0` | `exp_runnerfastverify`, `exp_rfdrawfault` (negative control), `exp_rfab` (`exp_rfabdispatch`, `exp_rfabmove`, `exp_rfabanim`, `exp_rfabdraw`, `exp_rfabstep`), `exp_rfprof` | Exact |
 | Idle GC gate: skips idle `DoGenerationalGC(-1)` frames with no new GC allocations (tracked via `YYSlot::allocSlot`), running on ≥64 allocs, room change, or 60-frame cadence | `gc_idle.c` | none | `exp_gcidle0` | `exp_gcidleab` | Exact skip |
 | `instance_exists` (`F_InstanceExists`) native: cached `CObjectGM*` + `ms_ID2Instance` lookup without `WithObjIterator` | `exists_native.c` | none | `exp_existsnative0` | `exp_existsverify`, `exp_existsfault` (negative control), `exp_existsab` | Exact native |
