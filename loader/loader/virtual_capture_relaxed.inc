@@ -20,8 +20,14 @@ static int relaxed_quad(const Quad *q) {
     }
     if (xmax <= 0 || ymax <= 0 || xmin >= 70 || ymin >= 70) return REPLAY_DROP;
     if (xmin >= 0 && ymin >= 0 && xmax <= 70 && ymax <= 70) return REPLAY_KEEP;
+    /* Large finite coordinates lose precision in clip_quad()'s edge intersection
+     * (t can round to 0 or 1, making the clipped polygon depend on winding). Keep
+     * them on the materialization path instead of clipping or dropping. */
+    if (xmin < -1048576.0f || xmax > 1048576.0f ||
+        ymin < -1048576.0f || ymax > 1048576.0f) return -1;
     /* Any corner order and UV layout are allowed. A rotated quad crossing
-     * the boundary falls back; a wholly contained rotated quad is replayed. */
+     * the boundary is clipped by clip_quad() into triangles on [0, 70]^2
+     * unless disabled (exp_vcaprotclip0 / exp_vcaprotclipab). */
     for (i = 0; i < 6; ++i) {
         const Vertex *v = &q->vertices[i];
         if ((v->x != xmin && v->x != xmax) ||
@@ -34,7 +40,13 @@ static int relaxed_quad(const Quad *q) {
                 const Vertex *a = &clipped[j], *b = a + 1, *c = a + 2;
                 double area = ((double)b->x - a->x) * ((double)c->y - a->y) -
                               ((double)b->y - a->y) * ((double)c->x - a->x);
-                if (area != 0) return -1;
+                if (area != 0) {
+                    if (virtual_capture_rotclip && !virtual_capture_rotclip_ab_off) {
+                        ++virtual_capture_rotclipped_quads;
+                        return REPLAY_CLIP;
+                    }
+                    return -1;
+                }
             }
             return REPLAY_DROP;
         }

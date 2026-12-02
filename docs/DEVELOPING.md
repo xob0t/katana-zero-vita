@@ -109,7 +109,7 @@ Files are in `loader/loader/`. "Exact" means bit-identical game state and draws,
 | Enemy attack timing of the PC version (GAME menu ENEMY TIMING row) | `enemy_timing.c`, `katana_menu.c` | `enemyTiming` | `enemyTiming=1` or the menu (ANDROID) | | Gameplay (PC rules) |
 | Slash, smoke and death slow-mo rules of the PC version (same switch) | `pc_rules.c` | `enemyTiming` | the same | | Gameplay (PC rules) |
 | Level time limits and slow-mo meter of the PC version (GAME menu TIMER & SLOW-MO row) | `timer_slowmo.c`, `katana_menu.c` | `timerSlowmo` | `timerSlowmo=1` or the menu (ANDROID) | | Gameplay (PC rules) |
-| Enemy surface captures without render-target switches | `virtual_capture.c` | none | `exp_vcapture0`; `exp_vcdefer0` (disables closed-capture blend/flush/clear deferral only) | `exp_vcapexact` (exact geometry instead of the default relaxed mode), `exp_vcapab`, `exp_vcdeferab`, `exp_vcdeferverify`, `exp_vcdeferfault` (negative control) | See the file |
+| Enemy surface captures without render-target switches | `virtual_capture.c` | none | `exp_vcapture0`; `exp_vcdefer0` (disables closed-capture blend/flush/clear deferral only); `exp_vcaprotclip0` (disables rotated boundary-crossing quad clipping) | `exp_vcapexact` (exact geometry instead of the default relaxed mode), `exp_vcapab`, `exp_vcdeferab`, `exp_vcdeferverify`, `exp_vcdeferfault` (negative control), `exp_vcaprotclipab` | See the file |
 
 ### Rooms and effects
 

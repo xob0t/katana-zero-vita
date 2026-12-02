@@ -4,7 +4,10 @@
  * Graphics::Flush/SetTexture, built-in shaders, and non-capture targets/clears (eliminating the
  * 1/frame GXM scene materialization: -1.15 ms/frame total in haunted_alien2, -0.07..-0.47 ms CPU
  * across bunker2_3/haunted_alien2/club_4_2/mansion_2_2 at 500 MHz). Switches: exp_vcdefer0 (off),
- * exp_vcdeferab (in-run A/B), exp_vcdeferverify (state/texture check), exp_vcdeferfault (fault). */
+ * exp_vcdeferab (in-run A/B), exp_vcdeferverify (state/texture check), exp_vcdeferfault (fault).
+ * Rotated boundary-crossing quads in relaxed geometry (bypassed by exp_vcapexact) are clipped into
+ * triangles via clip_quad() instead of materializing: exp_vcaprotclip0 (off; takes precedence over
+ * exp_vcaprotclipab), exp_vcaprotclipab (in-run A/B by report window; requires debugMode). */
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -68,9 +71,10 @@ int virtual_capture_ab, virtual_capture_ab_off; /* exp_vcapab (debugMode): no ne
  * state/blend/texture equivalence, exp_vcdeferfault injects a restore fault as negative control. */
 int virtual_capture_defer = 1, virtual_capture_defer_ab, virtual_capture_defer_ab_off;
 int virtual_capture_defer_verify, virtual_capture_defer_fault;
+int virtual_capture_rotclip = 1, virtual_capture_rotclip_ab, virtual_capture_rotclip_ab_off;
 unsigned virtual_capture_defer_blend, virtual_capture_defer_texture, virtual_capture_defer_other;
 unsigned virtual_capture_defer_restored, virtual_capture_defer_verify_ok, virtual_capture_defer_verify_mismatch;
-unsigned virtual_capture_relaxed_replays, virtual_capture_clipped_quads;
+unsigned virtual_capture_relaxed_replays, virtual_capture_clipped_quads, virtual_capture_rotclipped_quads;
 unsigned virtual_capture_materializations, virtual_capture_quads_recorded;
 unsigned virtual_capture_capture_fallbacks, virtual_capture_install_failures;
 unsigned virtual_capture_materializations_by_reason[VC_REASON_COUNT];
@@ -1412,6 +1416,8 @@ int virtual_capture_install(void *(*rx_alloc)(size_t)) {
     virtual_capture_defer_ab = debugMode && exp_flag("vcdeferab");
     virtual_capture_defer_verify = debugMode && exp_flag("vcdeferverify");
     virtual_capture_defer_fault = debugMode && exp_flag("vcdeferfault");
+    virtual_capture_rotclip = !exp_flag("vcaprotclip0");
+    virtual_capture_rotclip_ab = debugMode && exp_flag("vcaprotclipab");
     replacements[H_CAPTURE] = (uintptr_t)virtual_capture_script;
     replacements[H_TARGET] = (uintptr_t)virtual_capture_target;
     replacements[H_TEXTURE_GET] = (uintptr_t)virtual_capture_texture_get;
@@ -1426,17 +1432,19 @@ int virtual_capture_install(void *(*rx_alloc)(size_t)) {
  * katana_prof.c calls virtual_capture_hook_count() across two 0..NHOOKS-1 loops
  * (2 * (NHOOKS + 1) calls) once per 2-second profiling report window. */
 static void defer_report_window(void) {
-    static unsigned prev_mat, prev_blend, prev_tex, prev_other, prev_rest;
+    static unsigned prev_mat, prev_blend, prev_tex, prev_other, prev_rest, prev_rot;
     unsigned dmat = virtual_capture_materializations - prev_mat;
     unsigned dblend = virtual_capture_defer_blend - prev_blend;
     unsigned dtex = virtual_capture_defer_texture - prev_tex;
     unsigned dother = virtual_capture_defer_other - prev_other;
     unsigned drest = virtual_capture_defer_restored - prev_rest;
+    unsigned drot = virtual_capture_rotclipped_quads - prev_rot;
     prev_mat = virtual_capture_materializations;
     prev_blend = virtual_capture_defer_blend;
     prev_tex = virtual_capture_defer_texture;
     prev_other = virtual_capture_defer_other;
     prev_rest = virtual_capture_defer_restored;
+    prev_rot = virtual_capture_rotclipped_quads;
     if (dblend || dtex || dother || drest || virtual_capture_defer_ab || virtual_capture_defer_verify) {
         debugPrintf("[VCDEFER] window: defer %s | mat %u | deferred blend %u tex %u other %u | restored %u | verify ok %u mismatch %u\n",
             (virtual_capture_defer && !virtual_capture_defer_ab_off) ? "on" : "off",
@@ -1445,6 +1453,12 @@ static void defer_report_window(void) {
     }
     if (virtual_capture_defer_ab)
         virtual_capture_defer_ab_off = !virtual_capture_defer_ab_off;
+    if (virtual_capture_rotclip_ab) {
+        debugPrintf("[VCROTCLIP] window: rotclip %s | classified %u | mat %u\n",
+            (virtual_capture_rotclip && !virtual_capture_rotclip_ab_off) ? "on" : "off",
+            drot, dmat);
+        virtual_capture_rotclip_ab_off = !virtual_capture_rotclip_ab_off;
+    }
 }
 int virtual_capture_hook_count(void) {
     static unsigned calls;
