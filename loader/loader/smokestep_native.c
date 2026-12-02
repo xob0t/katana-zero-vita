@@ -7,9 +7,10 @@
  * math, direct place_native_query contact gates (respecting fx_rate.c's temporary place_meeting override), and
  * inline same-sprite begin_animation.
  *
- * Rare enemy/player physical contact hits (<1% of cloud ticks) restore the 6 scalar oscillator/layer writes and
- * delegate to the original event so with(obj) enemy timer writes and push physics stay 100% identical without
- * duplicating that cold branch.
+ * Enemy and player physical contact hits (when place_meeting/instance_place are unmodified) are also handled
+ * natively via a single place_native_query per actor class, updating self.obj, enemy first_attack_timer/whip_timer,
+ * self.die, hspeed/vspeed and prev_speed without allocating or spinning with-iterators. Unexpected var types or
+ * overridden collision builtins restore the 6 pre-contact vars and delegate cleanly to the original event.
  *
  * Compiled with -ffp-contract=off (exact_sources.cmake).
  *
@@ -51,6 +52,7 @@ typedef RV *ABI (*script_fn)(void *self, void *other, RV *res, int argc, RV **ar
 typedef void ABI (*ss_builtin_fn)(RV *res, void *self, void *other, int argc, RV *args);
 typedef void ABI (*setpos_fn)(void *inst, float x, float y);
 typedef void ABI (*setspeed_fn)(void *inst, float spd);
+typedef RV *ABI (*ref_fn)(void *inst, int id);
 typedef float ABI (*pdir_fn)(float x1, float y1, float x2, float y2);
 typedef void ABI (*destroy_fn)(void *self, void *other, int argc, RV **args);
 typedef void ABI (*choose_fn)(RV *res, int argc, RV **args);
@@ -106,16 +108,18 @@ static inline void *rd_ptr(const void *p, size_t off) {
 
 static event_fn orig_step;
 static script_fn fn_begin_anim, fn_anim_code;
-static ss_builtin_fn raw_place_meeting, raw_motion_add;
+static ss_builtin_fn raw_place_meeting, raw_instance_place, raw_motion_add;
 static setpos_fn fn_set_pos;
-static setspeed_fn fn_set_speed;
+static setspeed_fn fn_set_speed, fn_set_hspeed, fn_set_vspeed;
+static ref_fn fn_var_ref;
 static pdir_fn fn_point_dir;
 static destroy_fn fn_destroy;
 static choose_fn fn_choose;
 
 static const int32_t *var_desc[NVARS];
 static const int32_t *var_anim_float_desc, *var_anim_max_desc, *var_anim_loop_desc;
-static const int32_t *fn_pm_desc, *fn_ma_desc;
+static const int32_t *var_obj_desc, *var_fat_desc, *var_whip_desc;
+static const int32_t *fn_pm_desc, *fn_ip_desc, *fn_ma_desc;
 static RunnerFunc **g_functions;
 static RunnerFunc **g_cur_function;
 static void **g_global_obj;
@@ -129,8 +133,8 @@ static int obj_enemy_id = -1, obj_player_id = -1, obj_slash_id = -1;
 static int installed;
 static int ss_verify, ss_fault, ss_ab, ss_prof, ab_off;
 
-static unsigned st_native, st_approach, st_settled, st_contact_fb, st_admit_fb;
-static unsigned v_ok, v_bad, v_skip;
+static unsigned st_native, st_approach, st_settled, st_actor_hit, st_contact_fb, st_admit_fb;
+static unsigned v_ok, v_bad, v_skip, v_actor_ok;
 static uint32_t prof_us, prof_calls;
 
 static inline RV *hash_peek(const void *entries, uint32_t mask, int32_t var_id) {
@@ -303,7 +307,109 @@ static int admit_and_load(void *self, RV **out_v, double *out_fr) {
 	return 1;
 }
 
-// Returns 1 if handled natively, 0 if restored and caller must run orig_step (rare enemy/player contact hit).
+static inline int can_direct_place(void) {
+	return (*g_functions + fn_pm_desc[1])->func == raw_place_meeting &&
+		(*g_functions + fn_ip_desc[1])->func == raw_instance_place;
+}
+
+static RV *peek_inst_var(void *self, const int32_t *desc) {
+	if (!desc)
+		return NULL;
+	const void *ht = rd_ptr(self, 0x24);
+	if (!ht)
+		return NULL;
+	uint32_t mask = rd_u32(ht, 8);
+	const void *ent = rd_ptr(ht, 16);
+	if (!ent || mask > 65535u || (mask & (mask + 1u)))
+		return NULL;
+	return hash_peek(ent, mask, desc[1]);
+}
+
+static void reload_self_vars(void *self, RV **v) {
+	const void *ht = rd_ptr(self, 0x24);
+	uint32_t mask = rd_u32(ht, 8);
+	const void *ent = rd_ptr(ht, 16);
+	for (int i = V_DIR; i < NVARS; i++)
+		v[i] = hash_peek(ent, mask, var_desc[i][1]);
+}
+
+typedef struct {
+	void *hit;
+	RV *hsp, *vsp, *fat, *wt;
+	int is_enemy;
+} ActorContact;
+
+static int prepare_actor_contact(void *self, void *hit, int is_enemy, int verifying, ActorContact *out) {
+	if (!hit || (*g_managed_objects && (rd_u32(hit, 0x7c) & 0x200000u)))
+		return 0;
+	const void *vt = rd_ptr(hit, 0);
+	if (!vt || (uintptr_t)rd_ptr(vt, 8) != std_get_fn)
+		return 0;
+	const void *ht = rd_ptr(hit, 0x24);
+	if (!ht)
+		return 0;
+	uint32_t mask = rd_u32(ht, 8);
+	const void *ent = rd_ptr(ht, 16);
+	if (!ent || mask > 65535u || (mask & (mask + 1u)))
+		return 0;
+	RV *hsp = hash_peek(ent, mask, var_desc[V_HSP][1]);
+	RV *vsp = hash_peek(ent, mask, var_desc[V_VSP][1]);
+	if (!hsp || !vsp || !is_real(hsp) || !is_real(vsp) || !isfinite(hsp->v.d) || !isfinite(vsp->v.d))
+		return 0;
+	RV *fat = NULL, *wt = NULL;
+	if (is_enemy) {
+		if (verifying)
+			return 0; // enemy contact mutates another instance's timers; verify skips it
+		if (rd_i32(hit, 0x80) < 100000 || (rd_u32(hit, 0x7c) & 0x100007u) != 4u)
+			return 0;
+		fat = hash_peek(ent, mask, var_fat_desc[1]);
+		wt = hash_peek(ent, mask, var_whip_desc[1]);
+		if (!fat || !wt || !is_real(fat) || !is_real(wt) || !isfinite(fat->v.d))
+			return 0;
+	}
+	RV *existing_obj = peek_inst_var(self, var_obj_desc);
+	if (existing_obj && ((0x46u & (1u << (existing_obj->kind & 0x1fu))) != 0u))
+		return 0;
+	out->hit = hit;
+	out->hsp = hsp;
+	out->vsp = vsp;
+	out->fat = fat;
+	out->wt = wt;
+	out->is_enemy = is_enemy;
+	return 1;
+}
+
+static void commit_actor_contact(void *self, RV **v, const ActorContact *c, double eps) {
+	// Assign self.obj = instance ref (kind 15, w0 = id, w1 = 0x04000001).
+	// If self.obj does not exist yet, InternalGetYYVarRefL may rehash self's table; reload v[] if so.
+	RV *obj_rv = peek_inst_var(self, var_obj_desc);
+	if (!obj_rv) {
+		obj_rv = fn_var_ref(self, var_obj_desc[1]);
+		reload_self_vars(self, v);
+	}
+	obj_rv->v.w[0] = rd_u32(c->hit, 0x80);
+	obj_rv->v.w[1] = 0x04000001u;
+	obj_rv->flags = 0;
+	obj_rv->kind = 15u;
+	if (c->is_enemy) {
+		if (cmp_real(c->fat->v.d, 20.0, eps) < 0)
+			set_real(c->fat, 20.0);
+		set_real(c->wt, 30.0);
+	}
+	if (cmp_real(c->hsp->v.d, 0.0, eps) != 0) {
+		v[V_DIE]->v.d = 1.0;
+		v[V_DIE]->kind = 13u;
+		fn_set_hspeed(self, (float)(c->hsp->v.d / 10.0));
+	}
+	if (cmp_real(c->vsp->v.d, 0.0, eps) != 0) {
+		v[V_DIE]->v.d = 1.0;
+		v[V_DIE]->kind = 13u;
+		fn_set_vspeed(self, (float)(c->vsp->v.d / 10.0));
+	}
+	set_real(v[V_PREV_SPEED], (double)rd_f32(self, 0xd4));
+}
+
+// Returns 1 if handled natively, 0 if restored and caller must run orig_step (rare fallback).
 static int run_native(void *self, void *other, RV **v, double fr, int verifying) {
 	double eps = *g_epsilon;
 	static const uint64_t k002_bits = 0x3f60624dd2f1a9fcull; // 0.002
@@ -387,18 +493,41 @@ static int run_native(void *self, void *other, RV **v, double fr, int verifying)
 		// Lines 94-136: in_screen contacts
 		if (bool_val(v[V_IN_SCREEN])) {
 			float fx = rd_f32(self, 0xb8), fy = rd_f32(self, 0xbc);
-			if (call_place_meeting(self, other, fx, fy, obj_enemy_id) ||
-					call_place_meeting(self, other, fx, fy, obj_player_id)) {
-				// Restore the 6 pre-contact vars and run original for exact enemy/player contact handling
-				*v[V_DIR] = sv_dir; *v[V_DRAW_LAYER] = sv_dl;
-				*v[V_OFFSET] = sv_off; *v[V_VSP] = sv_vsp;
-				*v[V_HOFFSET] = sv_hoff; *v[V_HSP] = sv_hsp;
-				if (!verifying)
-					st_contact_fb++;
-				return 0;
+			if (can_direct_place()) {
+				void *ehit = place_native_query(self, fx, fy, obj_enemy_id, 0);
+				void *phit = place_native_query(self, fx, fy, obj_player_id, 0);
+				ActorContact ec, pc;
+				if ((ehit && !prepare_actor_contact(self, ehit, 1, verifying, &ec)) ||
+						(phit && !prepare_actor_contact(self, phit, 0, verifying, &pc))) {
+					*v[V_DIR] = sv_dir; *v[V_DRAW_LAYER] = sv_dl;
+					*v[V_OFFSET] = sv_off; *v[V_VSP] = sv_vsp;
+					*v[V_HOFFSET] = sv_hoff; *v[V_HSP] = sv_hsp;
+					if (!verifying) st_contact_fb++;
+					return 0;
+				}
+				if (ehit) {
+					commit_actor_contact(self, v, &ec, eps);
+					if (!verifying) st_actor_hit++;
+				}
+				if (phit) {
+					commit_actor_contact(self, v, &pc, eps);
+					if (verifying) v_actor_ok++;
+					else st_actor_hit++;
+				}
+				if (place_native_query(self, fx, fy, obj_slash_id, 1) != NULL)
+					v[V_ALPHA]->v.d -= k002s;
+			} else {
+				if (call_place_meeting(self, other, fx, fy, obj_enemy_id) ||
+						call_place_meeting(self, other, fx, fy, obj_player_id)) {
+					*v[V_DIR] = sv_dir; *v[V_DRAW_LAYER] = sv_dl;
+					*v[V_OFFSET] = sv_off; *v[V_VSP] = sv_vsp;
+					*v[V_HOFFSET] = sv_hoff; *v[V_HSP] = sv_hsp;
+					if (!verifying) st_contact_fb++;
+					return 0;
+				}
+				if (call_place_meeting(self, other, fx, fy, obj_slash_id))
+					v[V_ALPHA]->v.d -= k002s;
 			}
-			if (call_place_meeting(self, other, fx, fy, obj_slash_id))
-				v[V_ALPHA]->v.d -= k002s;
 		}
 		// Lines 140-158: speed = prev_speed; seek dest if dist > 4; cap/decay/scale speed
 		float pspd_f = (float)v[V_PREV_SPEED]->v.d;
@@ -490,34 +619,29 @@ static int run_native(void *self, void *other, RV **v, double fr, int verifying)
 
 typedef struct {
 	RV vars[NVARS];
-	RV a_float, a_max, a_loop;
-	int has_af, has_am, has_al;
+	RV a_float, a_max, a_loop, v_obj;
+	int has_af, has_am, has_al, has_obj;
 	uint32_t flags, spr, x, y, dir, spd, hspd, vspd;
 	uint32_t bbox[4], links[6];
 } CloudSnap;
 
-static RV *peek_inst_var(void *self, const int32_t *desc) {
-	if (!desc)
-		return NULL;
+static void take_snap(void *self, CloudSnap *s) {
 	const void *ht = rd_ptr(self, 0x24);
-	if (!ht)
-		return NULL;
 	uint32_t mask = rd_u32(ht, 8);
 	const void *ent = rd_ptr(ht, 16);
-	if (!ent || mask > 65535u || (mask & (mask + 1u)))
-		return NULL;
-	return hash_peek(ent, mask, desc[1]);
-}
-
-static void take_snap(void *self, RV **v, CloudSnap *s) {
-	for (int i = V_DIR; i < NVARS; i++)
-		s->vars[i] = *v[i];
+	for (int i = V_DIR; i < NVARS; i++) {
+		RV *rv = hash_peek(ent, mask, var_desc[i][1]);
+		if (rv)
+			s->vars[i] = *rv;
+	}
 	RV *af = peek_inst_var(self, var_anim_float_desc);
 	RV *am = peek_inst_var(self, var_anim_max_desc);
 	RV *al = peek_inst_var(self, var_anim_loop_desc);
+	RV *ob = peek_inst_var(self, var_obj_desc);
 	s->has_af = af != NULL; if (af) s->a_float = *af;
 	s->has_am = am != NULL; if (am) s->a_max = *am;
 	s->has_al = al != NULL; if (al) s->a_loop = *al;
+	s->has_obj = ob != NULL; if (ob) s->v_obj = *ob;
 	s->flags = rd_u32(self, 0x7c);
 	s->spr = rd_u32(self, 0x88);
 	s->x = rd_u32(self, 0xb8);
@@ -530,12 +654,28 @@ static void take_snap(void *self, RV **v, CloudSnap *s) {
 	memcpy(s->links, (const uint8_t *)self + 0x15c, 24);
 }
 
-static void restore_snap(void *self, RV **v, const CloudSnap *s) {
-	for (int i = V_DIR; i < NVARS; i++)
-		*v[i] = s->vars[i];
+static void restore_snap(void *self, const CloudSnap *s) {
+	const void *ht = rd_ptr(self, 0x24);
+	uint32_t mask = rd_u32(ht, 8);
+	const void *ent = rd_ptr(ht, 16);
+	for (int i = V_DIR; i < NVARS; i++) {
+		RV *rv = hash_peek(ent, mask, var_desc[i][1]);
+		if (rv)
+			*rv = s->vars[i];
+	}
 	if (s->has_af) { RV *af = peek_inst_var(self, var_anim_float_desc); if (af) *af = s->a_float; }
 	if (s->has_am) { RV *am = peek_inst_var(self, var_anim_max_desc); if (am) *am = s->a_max; }
 	if (s->has_al) { RV *al = peek_inst_var(self, var_anim_loop_desc); if (al) *al = s->a_loop; }
+	RV *ob = peek_inst_var(self, var_obj_desc);
+	if (ob) {
+		if (s->has_obj) {
+			*ob = s->v_obj;
+		} else {
+			ob->v.d = 0.0;
+			ob->flags = 0;
+			ob->kind = 5u;
+		}
+	}
 	memcpy((uint8_t *)self + 0x7c, &s->flags, 4);
 	memcpy((uint8_t *)self + 0x88, &s->spr, 4);
 	memcpy((uint8_t *)self + 0xb8, &s->x, 4);
@@ -577,14 +717,14 @@ static void ABI smokestep_hook(void *self, void *other) {
 			goto done;
 		}
 		CloudSnap s0, sa, sb;
-		take_snap(self, v, &s0);
+		take_snap(self, &s0);
 		uint32_t dirty_sent0[2] = { g_dirty_list[0], g_dirty_list[1] };
 		uint32_t test_sent0[2] = { g_test_list[0], g_test_list[1] };
 		int saved_anim_rep = fx_anim_repeat;
 		int handled = run_native(self, other, v, fr, 1);
 		if (!handled) {
 			fx_anim_repeat = saved_anim_rep;
-			restore_snap(self, v, &s0);
+			restore_snap(self, &s0);
 			g_dirty_list[0] = dirty_sent0[0]; g_dirty_list[1] = dirty_sent0[1];
 			g_test_list[0] = test_sent0[0]; g_test_list[1] = test_sent0[1];
 			v_skip++;
@@ -593,18 +733,21 @@ static void ABI smokestep_hook(void *self, void *other) {
 		}
 		if (ss_fault)
 			v[V_OFFSET]->v.d += 1.0;
-		take_snap(self, v, &sa);
+		take_snap(self, &sa);
 		// Restore everything (including dirty/test lists if !in_place called SetPosition) before running original
-		restore_snap(self, v, &s0);
+		restore_snap(self, &s0);
 		g_dirty_list[0] = dirty_sent0[0]; g_dirty_list[1] = dirty_sent0[1];
 		g_test_list[0] = test_sent0[0]; g_test_list[1] = test_sent0[1];
 		fx_anim_repeat = saved_anim_rep;
 		orig_step(self, other);
-		take_snap(self, v, &sb);
+		take_snap(self, &sb);
 
 		int ok = (sa.x == sb.x && sa.y == sb.y && sa.spr == sb.spr &&
 			sa.dir == sb.dir && sa.spd == sb.spd && sa.hspd == sb.hspd && sa.vspd == sb.vspd &&
-			sa.has_af == sb.has_af && (!sa.has_af || memcmp(&sa.a_float.v, &sb.a_float.v, 8) == 0));
+			sa.has_af == sb.has_af && (!sa.has_af || memcmp(&sa.a_float.v, &sb.a_float.v, 8) == 0) &&
+			sa.has_obj == sb.has_obj && (!sa.has_obj ||
+				((sa.v_obj.kind & 0xffffffu) == (sb.v_obj.kind & 0xffffffu) &&
+				 memcmp(&sa.v_obj.v, &sb.v_obj.v, 8) == 0)));
 		int bad_var = -1;
 		for (int i = V_DIR; i < NVARS && ok; i++) {
 			if ((sa.vars[i].kind & 0xffffffu) != (sb.vars[i].kind & 0xffffffu) ||
@@ -656,33 +799,42 @@ void smokestep_native_install(void) {
 	var_anim_float_desc = (const int32_t *)so_symbol(&yoyoloader_mod, "g_VAR_animation_float");
 	var_anim_max_desc = (const int32_t *)so_symbol(&yoyoloader_mod, "g_VAR_animation_max");
 	var_anim_loop_desc = (const int32_t *)so_symbol(&yoyoloader_mod, "g_VAR_animation_loop");
+	var_obj_desc = (const int32_t *)so_symbol(&yoyoloader_mod, "g_VAR_obj");
+	var_fat_desc = (const int32_t *)so_symbol(&yoyoloader_mod, "g_VAR_first_attack_timer");
+	var_whip_desc = (const int32_t *)so_symbol(&yoyoloader_mod, "g_VAR_whip_timer");
 	fn_pm_desc = (const int32_t *)so_symbol(&yoyoloader_mod, "g_FUNC_place_meeting");
+	fn_ip_desc = (const int32_t *)so_symbol(&yoyoloader_mod, "g_FUNC_instance_place");
 	fn_ma_desc = (const int32_t *)so_symbol(&yoyoloader_mod, "g_FUNC_motion_add");
 	g_functions = (RunnerFunc **)so_symbol(&yoyoloader_mod, "the_functions");
 	g_cur_function = (RunnerFunc **)so_symbol(&yoyoloader_mod, "g_pFunction");
 	g_global_obj = (void **)so_symbol(&yoyoloader_mod, "g_pGlobal");
 	std_get_fn = so_symbol(&yoyoloader_mod, "_ZN12YYObjectBase19InternalGetYYVarRefEi");
 	std_ref_fn = so_symbol(&yoyoloader_mod, "_ZN12YYObjectBase20InternalGetYYVarRefLEi");
+	fn_var_ref = (ref_fn)std_ref_fn;
 	g_epsilon = (const double *)so_symbol(&yoyoloader_mod, "g_GMLMathEpsilon");
 	g_profile_mode = (const uint8_t *)so_symbol(&yoyoloader_mod, "g_bProfile");
 	g_managed_objects = (const uint8_t *)so_symbol(&yoyoloader_mod, "g_enableManagedObjects");
 	g_dirty_list = (uint32_t *)so_symbol(&yoyoloader_mod, "s_dirty_list");
 	g_test_list = (uint32_t *)so_symbol(&yoyoloader_mod, "s_test_list");
 	raw_place_meeting = (ss_builtin_fn)so_symbol(&yoyoloader_mod, "_Z14F_PlaceMeetingR6RValueP9CInstanceS2_iPS_");
+	raw_instance_place = (ss_builtin_fn)so_symbol(&yoyoloader_mod, "_Z15F_InstancePlaceR6RValueP9CInstanceS2_iPS_");
 	raw_motion_add = (ss_builtin_fn)so_symbol(&yoyoloader_mod, "_Z11F_MotionAddR6RValueP9CInstanceS2_iPS_");
 	fn_set_pos = (setpos_fn)so_symbol(&yoyoloader_mod, "_ZN9CInstance11SetPositionEff");
 	fn_set_speed = (setspeed_fn)so_symbol(&yoyoloader_mod, "_ZN9CInstance8SetSpeedEf");
+	fn_set_hspeed = (setspeed_fn)so_symbol(&yoyoloader_mod, "_ZN9CInstance9SetHspeedEf");
+	fn_set_vspeed = (setspeed_fn)so_symbol(&yoyoloader_mod, "_ZN9CInstance9SetVspeedEf");
 	fn_point_dir = (pdir_fn)so_symbol(&yoyoloader_mod, "_Z21YYGML_point_directionffff");
 	fn_destroy = (destroy_fn)so_symbol(&yoyoloader_mod, "_Z22YYGML_instance_destroyP9CInstanceS0_iPP8YYRValue");
 	fn_choose = (choose_fn)so_symbol(&yoyoloader_mod, "_Z12YYGML_chooseR8YYRValueiPPS_");
 	fn_begin_anim = (script_fn)so_symbol(&yoyoloader_mod, "_Z26gml_Script_begin_animationP9CInstanceS0_R8YYRValueiPPS1_");
 	fn_anim_code = (script_fn)so_symbol(&yoyoloader_mod, "_Z25gml_Script_animation_codeP9CInstanceS0_R8YYRValueiPPS1_");
 	obj_find_fn obj_find = (obj_find_fn)so_symbol(&yoyoloader_mod, "_Z11Object_FindPKc");
-	if (!fn_pm_desc || !fn_ma_desc || !g_functions || !g_cur_function || !g_global_obj ||
+	if (!var_obj_desc || !var_fat_desc || !var_whip_desc ||
+			!fn_pm_desc || !fn_ip_desc || !fn_ma_desc || !g_functions || !g_cur_function || !g_global_obj ||
 			!std_get_fn || !std_ref_fn || !g_epsilon || !g_profile_mode || !g_managed_objects ||
-			!g_dirty_list || !g_test_list || !raw_place_meeting || !raw_motion_add ||
-			!fn_set_pos || !fn_set_speed || !fn_point_dir || !fn_destroy || !fn_choose ||
-			!fn_begin_anim || !fn_anim_code || !obj_find) {
+			!g_dirty_list || !g_test_list || !raw_place_meeting || !raw_instance_place || !raw_motion_add ||
+			!fn_set_pos || !fn_set_speed || !fn_set_hspeed || !fn_set_vspeed ||
+			!fn_point_dir || !fn_destroy || !fn_choose || !fn_begin_anim || !fn_anim_code || !obj_find) {
 		debugPrintf("native smoke cloud Step: NOT installed (symbols)\n");
 		return;
 	}
@@ -713,18 +865,18 @@ void smokestep_native_report(int frames) {
 	if (ss_verify || ss_ab || ss_prof || st_native || st_contact_fb || st_admit_fb) {
 		float f = (float)frames;
 		if (ss_verify)
-			debugPrintf("[SMOKESTEP] /f: nat %.1f (app %.1f set %.1f) contact_fb %.1f admit_fb %.1f%s | verify ok %u mismatch %u skip %u\n",
-				st_native / f, st_approach / f, st_settled / f, st_contact_fb / f, st_admit_fb / f,
+			debugPrintf("[SMOKESTEP] /f: nat %.1f (app %.1f set %.1f act %.1f) contact_fb %.1f admit_fb %.1f%s | verify ok %u (act %u) mismatch %u skip %u\n",
+				st_native / f, st_approach / f, st_settled / f, st_actor_hit / f, st_contact_fb / f, st_admit_fb / f,
 				ss_ab ? (ab_off ? " | A/B off" : " | A/B on") : "",
-				v_ok, v_bad, v_skip);
+				v_ok, v_actor_ok, v_bad, v_skip);
 		else
-			debugPrintf("[SMOKESTEP] /f: nat %.1f (app %.1f set %.1f) contact_fb %.1f admit_fb %.1f%s\n",
-				st_native / f, st_approach / f, st_settled / f, st_contact_fb / f, st_admit_fb / f,
+			debugPrintf("[SMOKESTEP] /f: nat %.1f (app %.1f set %.1f act %.1f) contact_fb %.1f admit_fb %.1f%s\n",
+				st_native / f, st_approach / f, st_settled / f, st_actor_hit / f, st_contact_fb / f, st_admit_fb / f,
 				ss_ab ? (ab_off ? " | A/B off" : " | A/B on") : "");
 		if (ss_prof)
 			debugPrintf("[SMOKESTEP] prof: %.3fms/f (%.1f calls/f)\n", (prof_us / 1000.0f) / f, prof_calls / f);
 	}
-	st_native = st_approach = st_settled = st_contact_fb = st_admit_fb = 0;
+	st_native = st_approach = st_settled = st_actor_hit = st_contact_fb = st_admit_fb = 0;
 	prof_us = prof_calls = 0;
 	if (ss_ab)
 		ab_off = !ab_off;
