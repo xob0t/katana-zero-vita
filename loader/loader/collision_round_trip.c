@@ -169,6 +169,35 @@ static void shadow_remove(void *live, const float *min, const float *max, void *
 // ---- Hooks ----
 static void stat_update(void *inst, int kind, uint32_t us); // kind 0 real move, 1 no-op run, 2 skipped
 
+// Exact read-only check for whether crt_update(inst) would currently skip a round-trip UpdateTree reinsertion
+// without modifying the R-tree, shadow trees, or profiling counters.
+int crt_would_skip(void *inst) {
+	if (!installed || !inst || !collision_round_trip || (crt_ab && crt_ab_off) || crt_verify || crt_prof || crt_stat)
+		return 0;
+	uint32_t f = word(inst, 0x7c);
+	if (!(f & 0x8000u))
+		return 0;
+	void *obj = (void *)(uintptr_t)word(inst, 0x68);
+	if (!obj)
+		return 0;
+	int domain = (f & 0x4000000u) ? 2 : (int)((f >> 25) & 1);
+	void *tree = collision_trees[domain];
+	if (!tree || ((uint8_t *)tree)[4])
+		return 0;
+	uint32_t of = word(obj, 0x50);
+	if (!(of & 0x10u))
+		return 0;
+	if (!(of & 0x28u) && !*add_all_objects && !(f & 0x20u))
+		return 0;
+	if ((f & 0x200000u) && *managed_objects)
+		return 0;
+	const float *bb = (const float *)((const uint8_t *)inst + 0xec);
+	Rect nr = { bb[0] < bb[2] ? bb[0] : bb[2], bb[1] < bb[3] ? bb[1] : bb[3],
+		bb[0] > bb[2] ? bb[0] : bb[2], bb[1] > bb[3] ? bb[1] : bb[3] };
+	Record *r = lookup(inst);
+	return r && r->tree == tree && r->epoch == epoch && !memcmp(&r->r, &nr, sizeof(Rect));
+}
+
 // Called by move_contact_native.c's CollisionUpdate hook (in front of the runner's CollisionUpdate) when no native
 // move is armed. Returns true when the update was handled here (skipped), false to run the original.
 bool crt_update(void *inst, const float *old_box, update_fn orig) {

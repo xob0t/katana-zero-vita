@@ -5,7 +5,7 @@ hand. `tests/test_exp_flags.py` fails when it is out of date. What each switch d
 [DEVELOPING.md](DEVELOPING.md#feature-map) (every switch must be named there) and the owning file's header
 comment. Kinds are guessed from the name.
 
-298 switches.
+308 switches.
 
 | Switch | Owner | Also read in | Kind |
 |---|---|---|---|
@@ -107,9 +107,19 @@ comment. Kinds are guessed from the name.
 | `exp_hudsparksverify` | `hud_sparks.c` |  | verify |
 | `exp_hzlaser0` | `hazard_native.c` | `katana.c` | off-switch |
 | `exp_hzlaserab` | `hazard_native.c` |  | A/B |
+| `exp_hzlaserdraw0` | `hazard_native.c` |  | off-switch |
+| `exp_hzlaserdrawab` | `hazard_native.c` |  | A/B |
+| `exp_hzlaserdrawfault` | `hazard_native.c` |  | negative control |
+| `exp_hzlaserdrawprof` | `hazard_native.c` |  | profiling |
+| `exp_hzlaserdrawverify` | `hazard_native.c` |  | verify |
 | `exp_hzlaserfault` | `hazard_native.c` |  | negative control |
 | `exp_hzlaserprof` | `hazard_native.c` |  | profiling |
 | `exp_hzlaserverify` | `hazard_native.c` |  | verify |
+| `exp_hztile0` | `hazard_native.c` |  | off-switch |
+| `exp_hztileab` | `hazard_native.c` |  | A/B |
+| `exp_hztilefault` | `hazard_native.c` |  | negative control |
+| `exp_hztileprof` | `hazard_native.c` |  | profiling |
+| `exp_hztileverify` | `hazard_native.c` |  | verify |
 | `exp_inputnative0` | `katana.c` |  | off-switch |
 | `exp_laserab` | `laser_native.c` |  | A/B |
 | `exp_laserfast0` | `laser_native.c` |  | off-switch |
