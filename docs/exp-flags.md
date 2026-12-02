@@ -5,7 +5,7 @@ hand. `tests/test_exp_flags.py` fails when it is out of date. What each switch d
 [DEVELOPING.md](DEVELOPING.md#feature-map) (every switch must be named there) and the owning file's header
 comment. Kinds are guessed from the name.
 
-364 switches.
+368 switches.
 
 | Switch | Owner | Also read in | Kind |
 |---|---|---|---|
@@ -138,6 +138,10 @@ comment. Kinds are guessed from the name.
 | `exp_hztilefault` | `hazard_native.c` |  | negative control |
 | `exp_hztileprof` | `hazard_native.c` |  | profiling |
 | `exp_hztileverify` | `hazard_native.c` |  | verify |
+| `exp_idlestep0` | `idle_step_native.c` |  | off-switch |
+| `exp_idlestepab` | `idle_step_native.c` |  | A/B |
+| `exp_idlestepfault` | `idle_step_native.c` |  | negative control |
+| `exp_idlestepverify` | `idle_step_native.c` |  | verify |
 | `exp_inputnative0` | `katana.c` |  | off-switch |
 | `exp_laserab` | `laser_native.c` |  | A/B |
 | `exp_laserfast0` | `laser_native.c` |  | off-switch |
