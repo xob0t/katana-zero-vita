@@ -94,6 +94,7 @@ static uint32_t time_ctrl_tick;  // *frame_count when time_ctrl ran
 static int time_ctrl_room = -2;  // *current_room when time_ctrl ran
 static event_func orig_master_user0, orig_cutscene_master_user0, orig_passive_textbox_user0;
 static gml_script_fn orig_player_animation, orig_animation_code, orig_bullettime_check, orig_controller_check_pressed;
+int c30_animation_code_hooked;
 static void (*orig_instance_animate)(void *inst);
 static void (*orig_handle_alarm)(void);
 static void (*update_active_lists)(void);
@@ -314,11 +315,12 @@ static void *player_animation(void *self, void *other, void *result, int argc, v
 // animation_code inside player_animation, which runs it with fr = 1: fr = 2 at 30 ticks/s. orig is the script (or
 // whatever an entry hook on it calls through)
 void *combat30_animation_code(gml_script_fn orig, void *self, void *other, void *result, int argc, void **args) {
+	extern void *anim_native_call(gml_script_fn orig, void *self, void *other, void *result, int argc, void **args);
 	gml_rvalue *fr;
 	if (!c30_active || !in_player_animation || !(fr = global_var(var_fr)) || fr->kind != 0 || fr->val != 1.0)
-		return orig(self, other, result, argc, args);
+		return anim_native_call(orig, self, other, result, argc, args);
 	fr->val = 2.0;
-	void *r = orig(self, other, result, argc, args);
+	void *r = anim_native_call(orig, self, other, result, argc, args);
 	if ((fr = global_var(var_fr)) && fr->kind == 0 && fr->val == 2.0)
 		fr->val = 1.0;
 	return r;
@@ -659,6 +661,7 @@ void combat30_install(gml_func_entry *table) {
 	if (orig_player_animation && !fx_animation_code_hooked)
 		orig_animation_code = entry_hook(so_symbol(&yoyoloader_mod,
 			"_Z25gml_Script_animation_codeP9CInstanceS0_R8YYRValueiPPS1_"), animation_code);
+	c30_animation_code_hooked = orig_animation_code != NULL;
 	int anim_fr = orig_player_animation && (fx_animation_code_hooked || orig_animation_code);
 	if (!exp_flag("c30slowmo0"))
 		orig_controller_check_pressed = entry_hook(so_symbol(&yoyoloader_mod,

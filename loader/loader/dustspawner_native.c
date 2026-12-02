@@ -114,6 +114,7 @@ static Helper helpers[NHELPERS]={
 #ifndef DUSTSPAWNER_TEST
 extern int with_native_known_hook(uintptr_t addr, uint32_t w0, uint32_t w1);
 extern int idle_step_known_hook(uintptr_t addr, uint32_t w0, uint32_t w1);
+extern int spritedraw_known_hook(uintptr_t addr, uint32_t w0, uint32_t w1);
 #endif
 static int helpers_ok(void) {
  for(int i=0;i<NHELPERS;++i) {
@@ -121,7 +122,7 @@ static int helpers_ok(void) {
   uint32_t w0=word((void *)h->address,0), w1=word((void *)h->address,4);
   int match=(w0==h->a&&w1==h->b);
 #ifndef DUSTSPAWNER_TEST
-  if(!match) match=with_native_known_hook(h->address,w0,w1)||idle_step_known_hook(h->address,w0,w1);
+  if(!match) match=with_native_known_hook(h->address,w0,w1)||idle_step_known_hook(h->address,w0,w1)||spritedraw_known_hook(h->address,w0,w1);
 #endif
   REQUIRE(match,HELPER);
   REQUIRE(!h->got||*h->got==h->address,HELPER);

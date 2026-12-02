@@ -48,6 +48,7 @@ int vis_verify, vis_timing, vis_ab, vis_ab_off;
 static unsigned vis_reject_line[8], vis_reject_count[8];
 
 static Script orig_point, orig_screen;
+int visibility_point_installed(void) { return orig_point != NULL; }
 static Compare compare;
 static void **global;
 static double *epsilon;
