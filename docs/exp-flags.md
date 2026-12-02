@@ -5,7 +5,7 @@ hand. `tests/test_exp_flags.py` fails when it is out of date. What each switch d
 [DEVELOPING.md](DEVELOPING.md#feature-map) (every switch must be named there) and the owning file's header
 comment. Kinds are guessed from the name.
 
-322 switches.
+326 switches.
 
 | Switch | Owner | Also read in | Kind |
 |---|---|---|---|
@@ -66,6 +66,10 @@ comment. Kinds are guessed from the name.
 | `exp_emberdraw0` | `katana.c` |  | off-switch |
 | `exp_emberdrawab` | `ember_draw.c` |  | A/B |
 | `exp_emberdrawverify` | `ember_draw.c` |  | verify |
+| `exp_existsab` | `exists_native.c` |  | A/B |
+| `exp_existsfault` | `exists_native.c` |  | negative control |
+| `exp_existsnative0` | `exists_native.c` |  | off-switch |
+| `exp_existsverify` | `exists_native.c` |  | verify |
 | `exp_explokeep` | `explosion_lite.c` |  | other |
 | `exp_explorng` | `explosion_lite.c` |  | other |
 | `exp_exploshot` | `explosion_lite.c` |  | other |

@@ -763,6 +763,10 @@ void katana_late_install(void) {
 	// Always lets explicit collections, in-progress incremental sweeps (g_GCstate != 0), and force-single run.
 	extern void gc_idle_install(void);
 	gc_idle_install();
+	// Exact native F_InstanceExists (exists_native.c): entry-hooks F_InstanceExists directly so both registry
+	// callers (after cloth_instance_exists / instance_exists_no_trackers) and direct symbol callers use it.
+	extern void exists_native_install(void);
+	exists_native_install();
 	// Runner per-instance fast paths (runner_fast.c, exact): event dispatch through cached CEvents, instance movement
 	// and animation. exp_runnerfast0 / exp_rfdispatch0 / exp_rfmove0 / exp_rfanim0: off.
 	extern void runner_fast_install(void);
