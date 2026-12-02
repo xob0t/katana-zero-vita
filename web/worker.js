@@ -7,9 +7,14 @@ import { loadPyodide } from 'https://cdn.jsdelivr.net/pyodide/v314.0.8/full/pyod
 
 // GitHub Pages serves the repository itself, so these are the files in web/ and scripts/ of the same commit
 const SCRIPTS = ['builder.py', '../scripts/prepare_apk.py', '../scripts/patch_plt_calls.py',
-  '../scripts/vita_glyphs.py', '../scripts/extract_art.py', '../scripts/make_livearea.py'];
+  '../scripts/vita_glyphs.py', '../scripts/extract_art.py', '../scripts/make_livearea.py',
+  '../scripts/make_trophies.py'];
 // The prebuilt loader (copied from build/app/ to web/base/) and the LiveArea layout, by their name in /base
 const LOADER = { 'eboot.bin': 'base/eboot.bin', 'param.sfo': 'base/param.sfo', 'template.xml': '../livearea/template.xml' };
+const OPTIONAL_BASE = {
+  'trophies.json': 'base/trophies.json',
+  'trophy_icons.zip': 'base/trophy_icons.zip',
+};
 const VPK = '/out/KatanaZero.vpk';
 
 let python = null;    // Promise of the Pyodide instance with builder imported
@@ -33,6 +38,11 @@ async function startPython() {
     ...Object.entries(LOADER).map(([name, url]) => [url, '/base/' + name]),
   ];
   for (const [url, path] of files) py.FS.writeFile(path, await download(url));
+  for (const [name, url] of Object.entries(OPTIONAL_BASE)) {
+    try {
+      py.FS.writeFile('/base/' + name, await download(url));
+    } catch { /* optional metadata absent in a local checkout without base/ */ }
+  }
   await py.runPythonAsync('import micropip\nawait micropip.install("pyelftools==0.33")');
   py.runPython('import sys\nsys.path.insert(0, "/py")\nimport builder');
   return py;

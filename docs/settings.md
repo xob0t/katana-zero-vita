@@ -50,6 +50,7 @@ Defaults come from the variable definitions in the file listed. "Nonzero" means 
 | `sameSoundLimit` | 3 | 0 or less = no limit, 1 to 8; above 8 counts as 8 | Most copies of one sound that play at once. | `sound_limit.c` |
 | `maxVoices` | 32 | 0 or less = the runner's 128, N > 0 | Audio voice count, set once after startup. | `katana.c` |
 | `asyncSave` | 1 | 0, nonzero | 1 writes checkpoints and options on a background thread. 0 writes them on the game thread (as does `exp_asyncsave0`). | `asyncsave.c` |
+| `trophies` | 1 | 0, nonzero | 1 enables local PS Vita trophies (`KTNZ00001_00`; retail firmware needs NoTrpDrm under `*main`, see [trophies.md](trophies.md)). 0 disables trophy initialisation and unlocks. | `katana_trophies.c` |
 | `rain` | 1 | 0, 1, 2; other values are ignored | 1 cheap rain drawn by the loader, 0 no rain, 2 the game's rain. If cheap rain can't install it falls back to 0. With 2, `katana.c` still runs each drop's Draw on alternate frames only (half the drops each frame). | `main.c`, `rain_cheap.c`, `katana.c` |
 | `replays` | 1 | 0, 1, 2; other values are ignored | 1 runs the native compact C replay engine (end-of-level VHS replay, bunker chapter montage, slow-mo ghosts, and death rewind using a fixed 4 MB LZ4 pool with zero GML GC growth); 0 disables replays and death rewind; 2 keeps the game's original GML replay. | `main.c`, `katana.c`, `replay_native.c` |
 | `pauseStack` | 1 | 0, nonzero | 1 draws the paused room picture's 10 stacked layers (behind the pause and options menus) as one quad with a shader that applies the 10 blends; 0 the game's 10 draws. | `pause_stack.c` |
@@ -95,7 +96,7 @@ These come from YoYo Loader Vita and mostly matter for other games. All default 
 | `winMode` | 0, nonzero | Old name: nonzero sets `platTarget=1`, 0 sets `platTarget=0`. |
 | `debugShaders` | 0, nonzero | Writes every shader source the runner compiles to `ux0:data/gms/shared/glsl/<n>.glsl`. |
 | `noSplash` | 0, nonzero | Skips the APK's `assets/splash.png` at boot. |
-| `maximizeMem` | 0, nonzero | Initialises vitaGL with `vglInitWithCustomThreshold` instead of `vglInitExtended`, and shows no message dialog for fatal errors (the log still gets them). |
+| `maximizeMem` | 0, nonzero | Initialises vitaGL with `vglInitWithCustomThreshold` instead of `vglInitExtended` (ignored while `trophies=1` with `app0:trophies.tsv` present, since `SceNpTrophySetupDialog` needs the Common Dialog pool), and shows no message dialog for fatal errors (the log still gets them). |
 | `maximizeNewlib` | `maximizeNewlib=1` anywhere in the file | Newlib heap of 300 MB instead of 240 MB. Read by `sbrk.c`, see [The file](#the-file). |
 | `squeezeMem` | 0, nonzero | vitaGL circular vertex pool of 3 KB instead of 2 MB and a 2 MB parameter buffer. Costs frame time in heavy rooms. |
 | `uncachedMem` | 0, nonzero | Turns off `vglUseCachedMem`. |

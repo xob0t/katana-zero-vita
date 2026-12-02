@@ -208,6 +208,7 @@ Files are in `loader/loader/`. "Exact" means bit-identical game state and draws,
 | Feature | Files | yyl.cfg | Off-switch | Kind |
 |---|---|---|---|---|
 | Background save writer | `asyncsave.c`, `netflix.c` | `asyncSave` | `exp_asyncsave0` | A crash right after a checkpoint can lose it |
+| Local PS Vita trophies (`KTNZ00001_00`, 1 Platinum + 22 Steam achievements) | `katana_trophies.c`, `scripts/make_trophies.py` | `trophies` | `trophies=0` | Port feature ([trophies.md](trophies.md)) |
 | Netflix extension offline (cloud slots as files) | `netflix.c` | none | none | Required |
 | Thread-safe APK reads | `stdio_mt.c` | none | none | Fix |
 | Startup: game.droid and audio groups read on a worker during the CPU-bound setup, handed to the runner's reads | `apk_prefetch.c`, `stdio_mt.c` | none | `exp_noprefetch` | Exact (same bytes) |

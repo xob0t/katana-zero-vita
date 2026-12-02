@@ -1528,6 +1528,8 @@ static void patch_performance() {
 	flame_lights_install(table);
 	extern void draw_extras_install(gml_func_entry *table);
 	draw_extras_install(table); // exact Draw natives: spaceoscillator, lighttunnel, 5 enemy Other_25, draw_enemy_icons
+	extern void katana_trophies_install(gml_func_entry *table);
+	katana_trophies_install(table);
 
 	katana_display_hook_draw();
 }

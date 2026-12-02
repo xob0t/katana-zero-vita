@@ -119,7 +119,8 @@ target_link_libraries(YoYoLoader
   SceTouch_stub
   SceVshBridge_stub
   SceAvPlayer_stub
-  SceNpTrophy_stub
+  SceNpTrophy_stub_weak
+  SceNpManager_stub_weak
 )
 
 if (KATANA_APP)
@@ -130,6 +131,13 @@ foreach(image icon0.png bg0.png startup.png)
     message(FATAL_ERROR "livearea/${image} missing: run uv run build.py <Katana ZERO APK>")
   endif()
 endforeach()
+# Trophy pack: generated at build time by scripts/make_trophies.py (build.py runs it), not committed
+set(TROPHY_DIR ${CMAKE_SOURCE_DIR}/../work/trophies)
+foreach(tfile TROPHY.TRP trophies.tsv)
+  if (NOT EXISTS ${TROPHY_DIR}/${tfile})
+    message(FATAL_ERROR "work/trophies/${tfile} missing: run uv run build.py (or uv run python scripts/make_trophies.py build)")
+  endif()
+endforeach()
 vita_create_self(eboot.bin YoYoLoader UNSAFE)
 vita_create_vpk(KatanaZero.vpk ${VITA_TITLEID} eboot.bin
   VERSION ${VITA_VERSION}
@@ -138,6 +146,8 @@ vita_create_vpk(KatanaZero.vpk ${VITA_TITLEID} eboot.bin
        ${LIVEAREA_ART}/bg0.png sce_sys/livearea/contents/bg0.png
        ${LIVEAREA_ART}/startup.png sce_sys/livearea/contents/startup.png
        ${CMAKE_SOURCE_DIR}/../livearea/template.xml sce_sys/livearea/contents/template.xml
+       ${TROPHY_DIR}/TROPHY.TRP sce_sys/trophy/KTNZ00001_00/TROPHY.TRP
+       ${TROPHY_DIR}/trophies.tsv trophies.tsv
 )
 else()
 vita_create_self(loader2.bin YoYoLoader UNSAFE)

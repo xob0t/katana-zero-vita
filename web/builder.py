@@ -5,12 +5,16 @@ what `prepare_apk.py` and `make_livearea.py` make on the command line. The VPK h
 (eboot.bin, param.sfo, LiveArea template), the LiveArea art drawn from the APK and game.apk itself, which the loader
 reads from app0: when it is there.
 """
+import json
 import os
 import sys
 import tempfile
 import zipfile
 
+from PIL import Image
+
 import make_livearea
+import make_trophies
 import prepare_apk
 
 VPK_FILES = (  # base file -> path in the VPK
@@ -114,6 +118,40 @@ def _build(apk, out, base, glyphs, log, progress, stage_log):
         make_livearea.game_art(files_in.path_of(game) if game else apk, work, log=stage_log)
         files = [(os.path.join(base, src), dst) for src, dst in VPK_FILES]
         files += [(os.path.join(work, src), dst) for src, dst in LIVEAREA]
+        trophies_meta_path = os.path.join(base, "trophies.json")
+        if os.path.isfile(trophies_meta_path):
+            with open(trophies_meta_path, encoding="utf-8") as mf:
+                meta = json.load(mf)
+            icon_bytes_by_id = {}
+            icons_zip_path = os.path.join(base, "trophy_icons.zip")
+            if os.path.isfile(icons_zip_path):
+                try:
+                    with zipfile.ZipFile(icons_zip_path, "r") as izf:
+                        names = set(izf.namelist())
+                        for item in meta.get("items", ()):
+                            tid = int(item["id"])
+                            member = f"{tid}.bin"
+                            if member in names:
+                                icon_bytes_by_id[tid] = izf.read(member)
+                except zipfile.BadZipFile:
+                    pass
+            icon0_path = os.path.join(work, "trophy_icon0.png")
+            icon0_img = None
+            if os.path.isfile(icon0_path):
+                with Image.open(icon0_path) as im:
+                    icon0_img = im.convert("RGBA")
+            comm_id, trp_bytes, tsv_bytes = make_trophies.build_from_web_meta(
+                meta, icon0_image=icon0_img, icon_bytes_by_id=icon_bytes_by_id
+            )
+            trp_out = os.path.join(work, "TROPHY.TRP")
+            tsv_out = os.path.join(work, "trophies.tsv")
+            with open(trp_out, "wb") as f:
+                f.write(trp_bytes)
+            with open(tsv_out, "wb") as f:
+                f.write(tsv_bytes)
+            files.append((trp_out, f"sce_sys/trophy/{comm_id}/TROPHY.TRP"))
+            files.append((tsv_out, "trophies.tsv"))
+            log(f"Trophies: {comm_id} ({len(icon_bytes_by_id)}/{len(meta.get('items', ()))} icons)")
         files.append((game_apk, "game.apk"))
         staged_vpk = os.path.join(work, "output.vpk")
         with zipfile.ZipFile(staged_vpk, "w", zipfile.ZIP_STORED) as vpk:
