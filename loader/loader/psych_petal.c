@@ -25,11 +25,12 @@
  * Step (gml_Object_obj_rosepetal_Step_0, APK 1.1.10):
  *
  *   Exact native replacement for the per-petal physics, flutter oscillation, bounds destroy, animation_code(), and
- *   ground landing checks. Settled petals (dead != 0) skip the dead place_meeting(..., obj_block) probes whose results
- *   the original discards via `&& !dead`. Non-ordinary instances, first-tick `!set`, or non-real/non-finite fields
- *   fall back to the original event before any write. exp_psychpetalstep0 keeps the original; exp_psychpetalstepverify
- *   (debug) snapshots instance variables, x/y/sprite_index, and RNG state, runs both native and original, and compares
- *   them bit for bit ([PSYCHPETALSTEP] line); exp_psychpetalstepfault is a negative control (base_x + 1e-6).
+ *   ground landing checks. Non-ordinary instances, first-tick `!set`, settled colliding petals (`dead && collision`,
+ *   whose original `place_meeting` probes can touch the collision dirty list), or non-real/non-finite/overflowing
+ *   fields fall back to the original event before any write or RNG call. exp_psychpetalstep0 keeps the original;
+ *   exp_psychpetalstepverify (debug) snapshots plain present instance variables, x/y/sprite_index, and RNG state on
+ *   non-colliding non-destroying ticks, runs both native and original, and compares them bit for bit
+ *   ([PSYCHPETALSTEP] line); exp_psychpetalstepfault is a negative control (base_x + 1e-6 on compared ticks only).
  */
 #include <vitasdk.h>
 #include <string.h>
@@ -310,11 +311,12 @@ static int petal_place_meeting_block(void *self, void *other, double px, double 
 }
 
 /* Native exact gml_Object_obj_rosepetal_Step_0 (APK 1.1.10, 0x48309a8).
- * Admission is read-only; any missing/non-real/non-finite variable, unset first tick,
- * or non-ordinary instance falls back to orig_petal_step before any write.
- * Settled petals (dead != 0) skip the dead place_meeting(..., obj_block) calls whose
- * results the original discards via `&& !dead`. */
-static int native_step(void *self, void *other) {
+ * Admission and derived-value finite guards are read-only; any missing/non-real/non-finite/overflowing
+ * variable, unset first tick, settled colliding petal, or non-ordinary instance falls back to
+ * orig_petal_step before any write or RNG call.
+ * Returns: 1 if handled natively, 0 if rejected (fall back to orig_petal_step),
+ * or -1 (only when verify_pass != 0) to skip replay comparison and run natively without fault. */
+static int native_step(void *self, void *other, int verify_pass, int inject_fault) {
 	if (!ordinary_instance(self) || !global_obj_ptr || !*global_obj_ptr) {
 		ns_reject[0]++;
 		return 0;
@@ -355,9 +357,9 @@ static int native_step(void *self, void *other) {
 	}
 
 	if (is_dead) {
-		if ((!is_col && (double)inst_x < -eps) || ((double)inst_y - rh) > eps) {
+		if (is_col || (double)inst_x < -eps || !isfinite((double)inst_y - rh) || ((double)inst_y - rh) > eps) {
 			ns_reject[4]++;
-			return 0; // rare destroy tick: run original
+			return 0; // colliding settled petals run place_meeting in original; rare destroy runs original
 		}
 		gml_rvalue ares = {0, 0, 5};
 		fn_animation_code(self, other, &ares, 0, NULL);
@@ -398,7 +400,9 @@ static int native_step(void *self, void *other) {
 
 	// Line 9-10: momentum integration (y truncates to float at Variable_SetValue_Direct)
 	base_x += mh * fr;
-	double y_val = (double)(float)((double)inst_y + mv * fr);
+	double y1_d = (double)inst_y + mv * fr;
+	float y1_f = (float)y1_d;
+	double y1 = (double)y1_f;
 
 	// Line 12-17: momentum damping
 	if (fabs(fr) > eps) {
@@ -417,33 +421,75 @@ static int native_step(void *self, void *other) {
 		base_x -= ((2.0 * fr) * size) * spd_mult;
 
 	// Line 25-30: vertical acceleration and fall
-	if ((vsp - vsp_max) < -eps)
+	double vsp_diff = vsp - vsp_max;
+	if (!isfinite(vsp_diff)) {
+		ns_reject[3]++;
+		return 0;
+	}
+	if (vsp_diff < -eps)
 		vsp += (0.02 * fr) * spd_mult;
-	y_val = (double)(float)(y_val + (((vsp * fr) * size) * spd_mult));
+	double y2_d = y1 + (((vsp * fr) * size) * spd_mult);
+	float y2_f = (float)y2_d;
 
-	// Line 33-49: flutter sway oscillation
+	// Line 33-49: flutter sway oscillation (defer yy_random until all guards pass)
 	double half_dist = dist / 2.0;
-	if ((offset - half_dist) < -eps)
+	double off_diff = offset - half_dist;
+	if (!isfinite(off_diff)) {
+		ns_reject[3]++;
+		return 0;
+	}
+	if (off_diff < -eps)
 		spd += (0.01 * fr) * spd_mult;
-	if ((offset - half_dist) > eps) {
+	int will_turn = 0;
+	if (off_diff > eps) {
 		spd -= (0.01 * fr) * spd_mult;
+		if (!isfinite(spd)) {
+			ns_reject[3]++;
+			return 0;
+		}
 		if (spd <= eps) {
 			spd = 0.0;
 			offset = 0.0;
 			dir = -dir;
 			base_x = (double)inst_x;
-			dist = yy_random(3.0) + 4.0;
+			will_turn = 1;
 		}
 	}
 
-	// Line 52-53: update offset and x
+	// Line 52-53: update offset and x (on will_turn, offset == 0 so x == base_x for any new dist in [4, 7])
 	offset += (spd * fr) * spd_mult;
-	if (step_fault)
-		base_x += 1e-6;
-	double x_val = base_x + (((dist * dir) * offset) * size);
+	double base_x_eff = inject_fault ? base_x + 1e-6 : base_x;
+	double x_clean = will_turn ? base_x : base_x + (((dist * dir) * offset) * size);
+	double x_val = will_turn ? base_x_eff : base_x_eff + (((dist * dir) * offset) * size);
+	float x_clean_f = (float)x_clean;
+	float x_f = (float)x_val;
+
+	// Guard every derived value BEFORE consuming RNG or mutating state (prevents Inf/NaN divergence)
+	if (!isfinite(base_x) || !isfinite(base_x_eff) || !isfinite(mh) || !isfinite(mv) || !isfinite(vsp) ||
+		!isfinite(y1_d) || !isfinite(y1_f) || !isfinite(y2_d) || !isfinite(y2_f) ||
+		!isfinite(spd) || !isfinite(offset) || !isfinite(x_clean) || !isfinite(x_clean_f) ||
+		!isfinite(x_val) || !isfinite(x_f) || !isfinite((double)y2_f - rh) ||
+		(will_turn && (!isfinite(dir * 8.0) || !isfinite((dir * 8.0) * size)))) {
+		ns_reject[3]++;
+		return 0;
+	}
+
+	// In verify replay mode, never execute paths that cannot be cleanly rewound (collision/landing or destroy)
+	if (verify_pass) {
+		if (is_col)
+			return -1;
+		if ((double)x_clean_f < -eps || (double)x_f < -eps || ((double)y2_f - rh) > eps)
+			return -1;
+	}
+
+	if (will_turn) {
+		dist = yy_random(3.0) + 4.0;
+		x_val = base_x_eff + (((dist * dir) * offset) * size);
+		x_f = (float)x_val;
+	}
 
 	// Commit scalar variables (preserving kind 0)
-	base_x_v->val = base_x;
+	base_x_v->val = base_x_eff;
 	mh_v->val = mh;
 	mv_v->val = mv;
 	vsp_v->val = vsp;
@@ -452,7 +498,10 @@ static int native_step(void *self, void *other) {
 	spd_v->val = spd;
 	dir_v->val = dir;
 
-	set_position(self, (float)x_val, (float)y_val);
+	// Preserve SetPosition's dirty-flag effect if the two y moves cancelled while x stayed fixed
+	if (y1_f != inst_y && y2_f == inst_y && x_f == inst_x)
+		set_position(self, inst_x, y1_f);
+	set_position(self, x_f, y2_f);
 
 	double cur_x = (double)f32_at(self, 0xb8);
 	double cur_y = (double)f32_at(self, 0xbc);
@@ -501,7 +550,7 @@ static int native_step(void *self, void *other) {
 			gml_rvalue sy = {snapped_y, 0, 0};
 			set_direct(self, v_y[1], (int)0x80000000, &sy);
 
-			for (int iter = 0; iter < 512; iter++) {
+			for (;;) {
 				double cx = (double)f32_at(self, 0xb8);
 				double cy = (double)f32_at(self, 0xbc);
 				if (petal_place_meeting_block(self, other, cx, cy + 1.0))
@@ -529,6 +578,24 @@ static void petal_snap_slots(int *slots[PETAL_SNAP_VARS]) {
 	slots[8] = v_size; slots[9] = v_spd_mult; slots[10] = v_dist; slots[11] = v_offset;
 	slots[12] = v_spd; slots[13] = v_dir; slots[14] = v_animation_index; slots[15] = v_anim_finished;
 	slots[16] = v_anim_float; slots[17] = v_anim_max; slots[18] = v_anim_speed; slots[19] = v_anim_loop;
+}
+
+static inline int is_plain_rvalue(const gml_rvalue *v) {
+	return ((1u << (v->kind & 31)) & 0x46u) == 0;
+}
+
+static int snap_can_rewind(const petal_snap *s) {
+	if (!is_plain_rvalue(&s->sprite_index))
+		return 0;
+	for (int i = 0; i < PETAL_SNAP_VARS; i++) {
+		// Animation slots (14..19) must already exist as plain values so animation_code cannot
+		// insert a new map key or release a reference-counted value during replay.
+		if (i >= 14 && !s->present[i])
+			return 0;
+		if (s->present[i] && !is_plain_rvalue(&s->vars[i]))
+			return 0;
+	}
+	return 1;
 }
 
 static void snap_petal(void *self, petal_snap *s) {
@@ -562,11 +629,7 @@ static void restore_petal(void *self, const petal_snap *s) {
 		if (v)
 			*v = s->vars[i];
 	}
-	gml_rvalue spr = s->sprite_index;
-	set_direct(self, v_sprite_index[1], (int)0x80000000, &spr);
-	gml_rvalue rx = {(double)s->x, 0, 0}, ry = {(double)s->y, 0, 0};
-	set_direct(self, v_x[1], (int)0x80000000, &rx);
-	set_direct(self, v_y[1], (int)0x80000000, &ry);
+	set_position(self, s->x, s->y);
 	if (rng_state && rng_index) {
 		memcpy(rng_state, s->rng, sizeof(s->rng));
 		*rng_index = s->rng_i;
@@ -600,7 +663,7 @@ static void petal_step(void *self, void *other) {
 		return;
 	}
 	if (!step_verify) {
-		if (native_step(self, other))
+		if (native_step(self, other, 0, 0) > 0)
 			ns_native++;
 		else {
 			ns_fallback++;
@@ -615,11 +678,8 @@ static void petal_step(void *self, void *other) {
 	}
 	petal_snap pre = {0}, post_nat = {0}, post_orig = {0};
 	snap_petal(self, &pre);
-	// Avoid double-destroying an instance in verify mode: skip verification near room edges.
-	gml_rvalue rh_rv = {0, 0, 5};
-	gv_room_height(self, 0, &rh_rv);
-	if (!is_real_finite(&rh_rv) || pre.x < 64.0f || pre.y > (float)rh_rv.val - 64.0f) {
-		if (native_step(self, other))
+	if (!snap_can_rewind(&pre)) {
+		if (native_step(self, other, 0, 0) > 0)
 			ns_native++;
 		else {
 			ns_fallback++;
@@ -627,10 +687,20 @@ static void petal_step(void *self, void *other) {
 		}
 		return;
 	}
-	int ok = native_step(self, other);
-	if (!ok) {
+	int rc = native_step(self, other, 1, step_fault);
+	if (rc == 0) {
 		ns_fallback++;
 		orig_petal_step(self, other);
+		return;
+	}
+	if (rc < 0) {
+		// Path cannot be cleanly rewound (collision/landing or destroy): run natively without fault
+		if (native_step(self, other, 0, 0) > 0)
+			ns_native++;
+		else {
+			ns_fallback++;
+			orig_petal_step(self, other);
+		}
 		return;
 	}
 	snap_petal(self, &post_nat);
