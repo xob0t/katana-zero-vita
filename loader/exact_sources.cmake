@@ -3,6 +3,7 @@
 
 # Native replacements must round exactly like the runner (no FMA contraction)
 set(EXACT_SOURCES
+  loader/anim_native.c
   loader/bike_draw.c
   loader/collision_native.c
   loader/cone_shadow.c

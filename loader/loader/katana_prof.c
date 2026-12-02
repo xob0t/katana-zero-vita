@@ -1014,6 +1014,8 @@ void katana_prof_report(int frames) {
 	smokestep_native_report(frames);
 	extern void idle_step_native_report(int frames);
 	idle_step_native_report(frames);
+	extern void anim_native_report(int frames);
+	anim_native_report(frames);
 	extern void option_defaults_report(int frames);
 	option_defaults_report(frames);
 	extern void replay_native_report(int frames);

@@ -120,9 +120,10 @@ static void *fx_animation_code(void *self, void *other, void *result, int argc, 
 		fr->val = fx_anim_fr;
 	int finished = 0;
 	void *ret = result;
+	extern void *anim_native_call(gml_script_fn orig, void *self, void *other, void *result, int argc, void **args);
 	for (int i = 0; i < n; i++) {
 		gml_rvalue scratch = {0, 0, 5}; // the script returns nothing; keep the first run's result
-		void *r = orig(self, other, i == 0 ? result : &scratch, argc, args);
+		void *r = anim_native_call(orig, self, other, i == 0 ? result : &scratch, argc, args);
 		if (i == 0)
 			ret = r;
 		gml_rvalue *f = fx_var(self, var_animation_finished);

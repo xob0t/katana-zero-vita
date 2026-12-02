@@ -5,11 +5,16 @@ hand. `tests/test_exp_flags.py` fails when it is out of date. What each switch d
 [DEVELOPING.md](DEVELOPING.md#feature-map) (every switch must be named there) and the owning file's header
 comment. Kinds are guessed from the name.
 
-368 switches.
+373 switches.
 
 | Switch | Owner | Also read in | Kind |
 |---|---|---|---|
 | `exp_allocprof` | `main.c` |  | profiling |
+| `exp_animcode0` | `anim_native.c` |  | off-switch |
+| `exp_animcodeab` | `anim_native.c` |  | A/B |
+| `exp_animcodefault` | `anim_native.c` |  | negative control |
+| `exp_animcodeprof` | `anim_native.c` |  | profiling |
+| `exp_animcodeverify` | `anim_native.c` |  | verify |
 | `exp_appsurf1280` | `katana_display.c` |  | other |
 | `exp_appsurf640` | `katana_display.c` |  | other |
 | `exp_asyncsave0` | `asyncsave.c` |  | off-switch |
