@@ -23,6 +23,7 @@ set(EXACT_SOURCES
   loader/letter_native.c
   loader/light_array_native.c
   loader/lightback_native.c
+  loader/meeting_native.c
   loader/minecart_native.c
   loader/move_contact_native.c
   loader/particle_lights.c

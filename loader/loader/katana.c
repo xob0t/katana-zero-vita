@@ -1388,6 +1388,13 @@ static void patch_performance() {
 		extern void place_native_install(void);
 		place_native_install();
 	}
+	// Exact natives for block_meeting, ground_meeting, on_a_slope and jumpdown_meeting (meeting_native.c): bypasses
+	// YYC script/legacy-function plumbing by calling place_native_query() directly and reading instance vars via
+	// inlined InternalReadYYVar. Installs after place_native_install. exp_meetingnative0 keeps the original scripts.
+	{
+		extern void meeting_native_install(void);
+		meeting_native_install();
+	}
 	// Exact natives of obj_orangelight Step and obj_lightback Step, from the static recompiler kill test
 	// (work/cpu_research/kill_test/REPORT.md): the events with the runner's compare/truth/variable helpers inlined
 	// (light_fast_inline.c). room_haunted_cart2 (129 lights): orangelight 2.13 -> 1.53 ms, lightback 0.51 -> 0.42 ms.
