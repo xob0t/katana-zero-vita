@@ -59,6 +59,7 @@ void enemy_half_rate_update(void);
 void options_menu_install(gml_func_entry *table);
 void options_menu_sync(void);
 void appsurf_copy_install(void);
+void appsurf_shader_gui_install(gml_func_entry *table);
 
 // katana_rx_alloc, entry_hook, gml_replace, stub_event
 #include "hooks.h"

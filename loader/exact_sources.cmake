@@ -34,6 +34,7 @@ set(EXACT_SOURCES
   loader/pressed_native.c
   loader/recolor_lights.c
   loader/region_native.c
+  loader/replay_native.c
   loader/rope_fast.c
   loader/runner_fast.c
   loader/shadow_native.c

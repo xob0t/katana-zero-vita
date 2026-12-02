@@ -51,14 +51,14 @@ Defaults come from the variable definitions in the file listed. "Nonzero" means 
 | `maxVoices` | 32 | 0 or less = the runner's 128, N > 0 | Audio voice count, set once after startup. | `katana.c` |
 | `asyncSave` | 1 | 0, nonzero | 1 writes checkpoints and options on a background thread. 0 writes them on the game thread (as does `exp_asyncsave0`). | `asyncsave.c` |
 | `rain` | 1 | 0, 1, 2; other values are ignored | 1 cheap rain drawn by the loader, 0 no rain, 2 the game's rain. If cheap rain can't install it falls back to 0. With 2, `katana.c` still runs each drop's Draw on alternate frames only (half the drops each frame). | `main.c`, `rain_cheap.c`, `katana.c` |
-| `replays` | 0 | 0, nonzero | 1 brings back the end-of-level replay and the death rewind. | `main.c`, `katana.c` |
+| `replays` | 1 | 0, 1, 2; other values are ignored | 1 runs the native compact C replay engine (end-of-level VHS replay, bunker chapter montage, slow-mo ghosts, and death rewind using a fixed 4 MB LZ4 pool with zero GML GC growth); 0 disables replays and death rewind; 2 keeps the game's original GML replay. | `main.c`, `katana.c`, `replay_native.c` |
 | `pauseStack` | 1 | 0, nonzero | 1 draws the paused room picture's 10 stacked layers (behind the pause and options menus) as one quad with a shader that applies the 10 blends; 0 the game's 10 draws. | `pause_stack.c` |
 | `dancerGlow` | 2 | 0 to 2 | The club dancers' rim glow. 2: the loader draws it with the game's lights, distances and alphas, one composited outline per side (`dancer_glow.c`; about 0.6 ms in club_0); 1: the game's own glow (in club_0 it also needs `roomLighting=1`); 0: no glow. | `katana.c`, `dancer_glow.c` |
 | `bloomDefault` | 0 | 0, nonzero | 1: BLOOM FX defaults to on, as in the game. 0: off on a fresh install and after the game's option resets. A choice saved in the GRAPHICS menu is kept either way. | `option_defaults.c` |
 | `restartFxDefault` | 0 | 0, nonzero | The same for RESTART FX (the wave distortion of the restart transition). | `option_defaults.c` |
-| `rewindFxDefault` | 0 | 0, nonzero | The same for REWIND FX (the VHS look of the death rewind; nothing to see unless `replays=1`). | `option_defaults.c` |
+| `rewindFxDefault` | 0 | 0, nonzero | The same for REWIND FX (the VHS look of the death rewind). | `option_defaults.c` |
 | `shadersDefault` | 0 | 0, nonzero | The same for SHADERS (needed by bloom, RESTART FX, REWIND FX and the replay's VHS look). | `option_defaults.c` |
-| `bloodSprayDefault` | 0 | 0, nonzero | The same for BLOOD SPRAY (blood drops and splatter). | `option_defaults.c` |
+| `bloodSprayDefault` | 1 | 0, nonzero | 1: BLOOD SPRAY (blood drops and splatter) defaults to on, as in the game. 0: off on a fresh install and after the game's option resets. A choice saved in the GRAPHICS menu is kept either way. | `option_defaults.c` |
 | `roomLighting` | 0 | 0, nonzero | 1 keeps the lamp glow in room_club_0 and room_haunted_cart2. | `room_lighting.c` |
 | `hudSparks` | 0 | 0, nonzero | 1 keeps the sparks the HUD's battery meter throws during slow motion. 0 doesn't create them, but draws their random numbers. | `hud_sparks.c` |
 | `flameLights` | 0 | 0, nonzero | 1 keeps the light of the player's flamethrower flames (room_mansion_2_2, room_mansion_3). 0 doesn't create those lights, but takes their instance ids. | `flame_lights.c` |

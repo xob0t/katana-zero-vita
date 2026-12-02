@@ -40,10 +40,9 @@ game's clock doubled, so fights play at full speed instead of slowing down; the 
 Some of the speedups change what you see or play:
 
 - Enemies think every other frame. Hits still land on time. **GAME → ENEMY AI** turns it off.
-- No end-of-level replay and no death rewind.
 - No touch controls: the front touch screen does nothing, and the options menu has no CONTROLS page for them.
-- Bloom, shaders, blood spray and the restart and rewind effects are off by default. With bloom on, some rooms run
-  at half the frame rate. They can be turned on in **GRAPHICS**.
+- Bloom, shaders and the restart and rewind effects are off by default. With bloom on, some rooms run at half the frame
+  rate. They can be turned on in **GRAPHICS**.
 - Simpler effects in heavy scenes: less lighting, lighter smoke, fog and explosions.
 - No sparks fly off the HUD's battery meter during slow motion.
 - The flamethrower's flames don't light up the room.

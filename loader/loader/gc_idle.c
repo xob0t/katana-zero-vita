@@ -35,6 +35,7 @@
 
 extern int debugMode;
 extern int replays;
+extern int replay_native_active;
 extern size_t newlib_heap_used(void);
 
 #define GC_IDLE_ALLOC_THRESH 64u
@@ -185,8 +186,8 @@ void gc_idle_install(void) {
 		debugPrintf("idle GC gate: off (exp_gcidle0)\n");
 		return;
 	}
-	if (replays) {
-		debugPrintf("idle GC gate: off (replays=1)\n");
+	if (replays && !replay_native_active) {
+		debugPrintf("idle GC gate: off (stock GML replays)\n");
 		return;
 	}
 	uintptr_t do_gc_addr = so_symbol(&yoyoloader_mod, "_Z16DoGenerationalGCi");

@@ -490,6 +490,98 @@ void appsurf_copy_install(void) {
 	debugPrintf("app surface copy scaling: installed\n");
 }
 
+/*
+ * Fullscreen Draw_64 shaders with the resized application surface: the game never calls
+ * display_set_gui_size, so GameMaker's GUI coordinate space matches application_surface
+ * (960x540 at renderRes=960, 640x360 at lower renderRes or on a dynamic-res drop). The five
+ * fullscreen Draw_64 shaders (obj_replay, obj_rewind, obj_blink, obj_blink_fxonly, obj_zoomblur)
+ * instead copy global.screen_width_real/screen_height_real (1280x720) into var_resolution_x/y and
+ * stretch application_surface to that size on the GUI, zooming by 4/3 (or 2x) and clipping the
+ * bottom-right HUD (including the VHS replay's "PRESS TO EJECT" prompt) off-screen when SHADERS
+ * is enabled. Sync var_resolution_x/y (and screen_width_real/height_real for the duration of the
+ * Draw_64 call, which obj_zoomblur's bloom pass and constant_shader_surface also read) to the live
+ * display_get_gui_width/height before running the original event.
+ */
+enum { SHGUI_REPLAY, SHGUI_REWIND, SHGUI_BLINK, SHGUI_BLINK_FXONLY, SHGUI_ZOOMBLUR, N_SHGUI };
+static const char *const shgui_events[N_SHGUI] = {
+	"gml_Object_obj_replay_Draw_64",
+	"gml_Object_obj_rewind_Draw_64",
+	"gml_Object_obj_blink_Draw_64",
+	"gml_Object_obj_blink_fxonly_Draw_64",
+	"gml_Object_obj_zoomblur_Draw_64",
+};
+static event_func shgui_orig[N_SHGUI];
+static builtin_fn shgui_get_w, shgui_get_h;
+static int *shgui_var_res_x, *shgui_var_res_y, *shgui_var_sw_real, *shgui_var_sh_real;
+
+static void shgui_draw(int idx, void *self, void *other) {
+	double gw = builtin_real(shgui_get_w, 0, NULL);
+	double gh = builtin_real(shgui_get_h, 0, NULL);
+	gml_rvalue *sw_v = NULL, *sh_v = NULL;
+	double saved_sw = 0.0, saved_sh = 0.0;
+	int restored_glob = 0;
+
+	if (gw > 0.0 && gh > 0.0) {
+		gml_rvalue *rx = instance_var(self, shgui_var_res_x);
+		gml_rvalue *ry = instance_var(self, shgui_var_res_y);
+		if (rx && (rx->kind & 0xffffff) == 0)
+			rx->val = gw;
+		if (ry && (ry->kind & 0xffffff) == 0)
+			ry->val = gh;
+
+		sw_v = global_var(shgui_var_sw_real);
+		sh_v = global_var(shgui_var_sh_real);
+		if (sw_v && sh_v && (sw_v->kind & 0xffffff) == 0 && (sh_v->kind & 0xffffff) == 0) {
+			saved_sw = sw_v->val;
+			saved_sh = sh_v->val;
+			sw_v->val = gw;
+			sh_v->val = gh;
+			restored_glob = 1;
+		}
+	}
+
+	shgui_orig[idx](self, other);
+
+	if (restored_glob) {
+		sw_v = global_var(shgui_var_sw_real);
+		sh_v = global_var(shgui_var_sh_real);
+		if (sw_v && (sw_v->kind & 0xffffff) == 0)
+			sw_v->val = saved_sw;
+		if (sh_v && (sh_v->kind & 0xffffff) == 0)
+			sh_v->val = saved_sh;
+	}
+}
+static void shgui_replay(void *s, void *o) { shgui_draw(SHGUI_REPLAY, s, o); }
+static void shgui_rewind(void *s, void *o) { shgui_draw(SHGUI_REWIND, s, o); }
+static void shgui_blink(void *s, void *o) { shgui_draw(SHGUI_BLINK, s, o); }
+static void shgui_blink_fxonly(void *s, void *o) { shgui_draw(SHGUI_BLINK_FXONLY, s, o); }
+static void shgui_zoomblur(void *s, void *o) { shgui_draw(SHGUI_ZOOMBLUR, s, o); }
+
+void appsurf_shader_gui_install(gml_func_entry *table) {
+	if (!app_surf_native || !table)
+		return;
+	shgui_get_w = (builtin_fn)so_symbol(&yoyoloader_mod, "_Z18F_YoYo_GetGUIWidthR6RValueP9CInstanceS2_iPS_");
+	shgui_get_h = (builtin_fn)so_symbol(&yoyoloader_mod, "_Z19F_YoYo_GetGUIHeightR6RValueP9CInstanceS2_iPS_");
+	shgui_var_res_x = (int *)so_symbol(&yoyoloader_mod, "g_VAR_var_resolution_x");
+	shgui_var_res_y = (int *)so_symbol(&yoyoloader_mod, "g_VAR_var_resolution_y");
+	shgui_var_sw_real = (int *)so_symbol(&yoyoloader_mod, "g_VAR_screen_width_real");
+	shgui_var_sh_real = (int *)so_symbol(&yoyoloader_mod, "g_VAR_screen_height_real");
+	if (!shgui_get_w || !shgui_get_h || !shgui_var_res_x || !shgui_var_res_y) {
+		debugPrintf("shader gui scaling: NOT installed (missing symbols)\n");
+		return;
+	}
+	static const event_func wrappers[N_SHGUI] = {
+		shgui_replay, shgui_rewind, shgui_blink, shgui_blink_fxonly, shgui_zoomblur
+	};
+	int hooked = 0;
+	for (int i = 0; i < N_SHGUI; i++) {
+		shgui_orig[i] = gml_replace(table, shgui_events[i], wrappers[i]);
+		if (shgui_orig[i])
+			hooked++;
+	}
+	debugPrintf("shader gui scaling: %d/%d Draw_64 events wrapped\n", hooked, N_SHGUI);
+}
+
 // Called from patch_performance: the application surface size
 void katana_display_install(void) {
 	app_width = (int *)so_symbol(&yoyoloader_mod, "g_ApplicationWidth");
