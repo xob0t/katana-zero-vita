@@ -585,8 +585,9 @@ void katana_prof_report(int frames) {
 		extern unsigned virtual_capture_materializations_by_reason[11], virtual_capture_rejections_used;
 		extern struct { unsigned line, count; } virtual_capture_rejections[128];
 		if (virtual_capture_virtual_captures || virtual_capture_materializations || virtual_capture_rejections_used) {
-			extern unsigned virtual_capture_relaxed_replays, virtual_capture_clipped_quads;
-			debugPrintf("[VCAP] relaxed replays %u clipped quads %u\n", virtual_capture_relaxed_replays, virtual_capture_clipped_quads);
+			extern unsigned virtual_capture_relaxed_replays, virtual_capture_clipped_quads, virtual_capture_rotclipped_quads;
+			debugPrintf("[VCAP] relaxed replays %u clipped quads %u (rotated %u)\n",
+				virtual_capture_relaxed_replays, virtual_capture_clipped_quads, virtual_capture_rotclipped_quads);
 			debugPrintf("[VCAP] virtual %u direct %u materialized %u | reasons %u %u %u %u %u %u %u %u %u %u %u\n",
 				virtual_capture_virtual_captures, virtual_capture_direct_replays, virtual_capture_materializations,
 				virtual_capture_materializations_by_reason[0], virtual_capture_materializations_by_reason[1],

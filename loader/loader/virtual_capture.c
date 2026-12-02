@@ -68,9 +68,10 @@ int virtual_capture_ab, virtual_capture_ab_off; /* exp_vcapab (debugMode): no ne
  * state/blend/texture equivalence, exp_vcdeferfault injects a restore fault as negative control. */
 int virtual_capture_defer = 1, virtual_capture_defer_ab, virtual_capture_defer_ab_off;
 int virtual_capture_defer_verify, virtual_capture_defer_fault;
+int virtual_capture_rotclip = 1, virtual_capture_rotclip_ab, virtual_capture_rotclip_ab_off;
 unsigned virtual_capture_defer_blend, virtual_capture_defer_texture, virtual_capture_defer_other;
 unsigned virtual_capture_defer_restored, virtual_capture_defer_verify_ok, virtual_capture_defer_verify_mismatch;
-unsigned virtual_capture_relaxed_replays, virtual_capture_clipped_quads;
+unsigned virtual_capture_relaxed_replays, virtual_capture_clipped_quads, virtual_capture_rotclipped_quads;
 unsigned virtual_capture_materializations, virtual_capture_quads_recorded;
 unsigned virtual_capture_capture_fallbacks, virtual_capture_install_failures;
 unsigned virtual_capture_materializations_by_reason[VC_REASON_COUNT];
@@ -1412,6 +1413,8 @@ int virtual_capture_install(void *(*rx_alloc)(size_t)) {
     virtual_capture_defer_ab = debugMode && exp_flag("vcdeferab");
     virtual_capture_defer_verify = debugMode && exp_flag("vcdeferverify");
     virtual_capture_defer_fault = debugMode && exp_flag("vcdeferfault");
+    virtual_capture_rotclip = !exp_flag("vcaprotclip0");
+    virtual_capture_rotclip_ab = debugMode && exp_flag("vcaprotclipab");
     replacements[H_CAPTURE] = (uintptr_t)virtual_capture_script;
     replacements[H_TARGET] = (uintptr_t)virtual_capture_target;
     replacements[H_TEXTURE_GET] = (uintptr_t)virtual_capture_texture_get;
@@ -1445,6 +1448,12 @@ static void defer_report_window(void) {
     }
     if (virtual_capture_defer_ab)
         virtual_capture_defer_ab_off = !virtual_capture_defer_ab_off;
+    if (virtual_capture_rotclip_ab) {
+        debugPrintf("[VCROTCLIP] window: rotclip %s | rotclipped %u | mat %u\n",
+            virtual_capture_rotclip_ab_off ? "off" : "on",
+            virtual_capture_rotclipped_quads, dmat);
+        virtual_capture_rotclip_ab_off = !virtual_capture_rotclip_ab_off;
+    }
 }
 int virtual_capture_hook_count(void) {
     static unsigned calls;
