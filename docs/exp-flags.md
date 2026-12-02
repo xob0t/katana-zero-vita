@@ -5,7 +5,7 @@ hand. `tests/test_exp_flags.py` fails when it is out of date. What each switch d
 [DEVELOPING.md](DEVELOPING.md#feature-map) (every switch must be named there) and the owning file's header
 comment. Kinds are guessed from the name.
 
-341 switches.
+345 switches.
 
 | Switch | Owner | Also read in | Kind |
 |---|---|---|---|
@@ -63,7 +63,11 @@ comment. Kinds are guessed from the name.
 | `exp_drawctrl0` | `draw_control_native.c` |  | off-switch |
 | `exp_drawctrlab` | `draw_control_native.c` |  | A/B |
 | `exp_drawctrlfault` | `draw_control_native.c` |  | negative control |
-| `exp_drawctrlverify` | `draw_control_native.c` |  | verify |
+| `exp_drawctrlverify` | `draw_control_native.c` | `draw_extras_native.c` | verify |
+| `exp_drawextras0` | `draw_extras_native.c` |  | off-switch |
+| `exp_drawextrasab` | `draw_extras_native.c` |  | A/B |
+| `exp_drawextrasfault` | `draw_extras_native.c` |  | negative control |
+| `exp_drawextrasverify` | `draw_extras_native.c` |  | verify |
 | `exp_droidcopy` | `apk_prefetch.c` |  | other |
 | `exp_dustnative0` | `katana.c` |  | off-switch |
 | `exp_dynrestest` | `katana_display.c` |  | other |
@@ -121,7 +125,7 @@ comment. Kinds are guessed from the name.
 | `exp_hzlaserdrawab` | `hazard_native.c` |  | A/B |
 | `exp_hzlaserdrawfault` | `hazard_native.c` |  | negative control |
 | `exp_hzlaserdrawprof` | `hazard_native.c` |  | profiling |
-| `exp_hzlaserdrawverify` | `hazard_native.c` | `light_array_native.c` | verify |
+| `exp_hzlaserdrawverify` | `hazard_native.c` | `draw_extras_native.c`, `light_array_native.c` | verify |
 | `exp_hzlaserfault` | `hazard_native.c` |  | negative control |
 | `exp_hzlaserprof` | `hazard_native.c` |  | profiling |
 | `exp_hzlaserverify` | `hazard_native.c` |  | verify |

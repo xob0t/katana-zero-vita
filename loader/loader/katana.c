@@ -702,6 +702,8 @@ void katana_late_install(void) {
 	pause_bg_late_install();
 	extern void flashlight_native_late_install(void);
 	flashlight_native_late_install(); // the builtin ids of flashlight_native.c (registry)
+	extern void draw_extras_late_install(void);
+	draw_extras_late_install(); // place_meeting verify hook (draw_extras_native.c)
 	// Virtual enemy captures before pause_stack: pause_stack swaps draw_surface_ext's registry entry, and
 	// virtual_capture_install requires the registry to still hold F_DrawSurfaceExt. Installed after pause_stack (as
 	// from #115) it never installed. Both work in this order: vcapture hooks GR_Surface_Draw, which F_DrawSurfaceExt
@@ -1516,6 +1518,8 @@ static void patch_performance() {
 	extern void lag_latch_install(gml_func_entry *table);
 	lag_latch_install(table); // lagLatch (lag_latch.c), 2 by default
 	flame_lights_install(table);
+	extern void draw_extras_install(gml_func_entry *table);
+	draw_extras_install(table); // exact Draw natives: spaceoscillator, lighttunnel, 5 enemy Other_25, draw_enemy_icons
 
 	katana_display_hook_draw();
 }

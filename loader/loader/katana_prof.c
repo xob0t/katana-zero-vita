@@ -989,6 +989,8 @@ void katana_prof_report(int frames) {
 	hud_sparks_report(frames);
 	extern void lag_latch_report(int frames);
 	lag_latch_report(frames);
+	extern void draw_extras_report(int frames);
+	draw_extras_report(frames);
 	flame_lights_report(frames);
 	extern void flashlight_native_report(int frames);
 	flashlight_native_report(frames);
