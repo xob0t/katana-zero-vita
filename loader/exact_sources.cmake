@@ -19,6 +19,7 @@ set(EXACT_SOURCES
   loader/hazard_native.c
   loader/held_native.c
   loader/hud_sparks.c
+  loader/idle_step_native.c
   loader/input_native.c
   loader/laser_native.c
   loader/letter_glyph.c
@@ -39,11 +40,13 @@ set(EXACT_SOURCES
   loader/runner_fast.c
   loader/shadow_native.c
   loader/smoke_create.c
+  loader/smokestep_native.c
   loader/tilemap_native.c
   loader/trail_lights.c
   loader/virtual_capture.c
   loader/visibility_native.c
   loader/wavy_native.c
+  loader/with_native.c
 )
 set_source_files_properties(${EXACT_SOURCES} PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 

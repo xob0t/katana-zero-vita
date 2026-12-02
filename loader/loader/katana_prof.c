@@ -936,6 +936,8 @@ void katana_prof_report(int frames) {
 		extern unsigned collision_fast_hits, collision_fallback_hits;
 		if (collision_fast_hits || collision_fallback_hits)
 			debugPrintf("[BBOX] fast %u fallback %u\n", collision_fast_hits, collision_fallback_hits);
+		extern void collision_native_report(int frames);
+		collision_native_report(frames);
 	}
 	katana_cloth_report(frames);
 	extern void fx_rate_report(int frames);
@@ -1000,12 +1002,18 @@ void katana_prof_report(int frames) {
 	gc_idle_report(frames);
 	extern void exists_native_report(int frames);
 	exists_native_report(frames);
+	extern void with_native_report(int frames);
+	with_native_report(frames);
 	extern void hazard_native_report(int frames);
 	hazard_native_report(frames);
 	extern void place_native_report(int frames);
 	place_native_report(frames);
 	extern void meeting_native_report(int frames);
 	meeting_native_report(frames);
+	extern void smokestep_native_report(int frames);
+	smokestep_native_report(frames);
+	extern void idle_step_native_report(int frames);
+	idle_step_native_report(frames);
 	extern void option_defaults_report(int frames);
 	option_defaults_report(frames);
 	extern void replay_native_report(int frames);

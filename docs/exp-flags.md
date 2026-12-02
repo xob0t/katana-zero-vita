@@ -5,7 +5,7 @@ hand. `tests/test_exp_flags.py` fails when it is out of date. What each switch d
 [DEVELOPING.md](DEVELOPING.md#feature-map) (every switch must be named there) and the owning file's header
 comment. Kinds are guessed from the name.
 
-347 switches.
+368 switches.
 
 | Switch | Owner | Also read in | Kind |
 |---|---|---|---|
@@ -34,6 +34,10 @@ comment. Kinds are guessed from the name.
 | `exp_c30timer0` | `combat30.c` |  | off-switch |
 | `exp_c30trace` | `combat30.c` |  | other |
 | `exp_clothall` | `katana.c` |  | other |
+| `exp_colscale0` | `collision_native.c` |  | off-switch |
+| `exp_colscaleab` | `collision_native.c` |  | A/B |
+| `exp_colscalefault` | `collision_native.c` |  | negative control |
+| `exp_colscaleverify` | `collision_native.c` |  | verify |
 | `exp_corpserest0` | `corpse_rest.c` |  | off-switch |
 | `exp_corpserestab` | `corpse_rest.c` |  | A/B |
 | `exp_corpserestclass` | `corpse_rest.c` |  | profiling |
@@ -134,6 +138,10 @@ comment. Kinds are guessed from the name.
 | `exp_hztilefault` | `hazard_native.c` |  | negative control |
 | `exp_hztileprof` | `hazard_native.c` |  | profiling |
 | `exp_hztileverify` | `hazard_native.c` |  | verify |
+| `exp_idlestep0` | `idle_step_native.c` |  | off-switch |
+| `exp_idlestepab` | `idle_step_native.c` |  | A/B |
+| `exp_idlestepfault` | `idle_step_native.c` |  | negative control |
+| `exp_idlestepverify` | `idle_step_native.c` |  | verify |
 | `exp_inputnative0` | `katana.c` |  | off-switch |
 | `exp_laserab` | `laser_native.c` |  | A/B |
 | `exp_laserfast0` | `laser_native.c` |  | off-switch |
@@ -222,6 +230,9 @@ comment. Kinds are guessed from the name.
 | `exp_placecmd0` | `place_native.c` |  | off-switch |
 | `exp_placenative0` | `place_native.c` |  | off-switch |
 | `exp_placeprof` | `place_native.c` |  | profiling |
+| `exp_placeslow0` | `place_native.c` |  | off-switch |
+| `exp_placeslowab` | `place_native.c` |  | A/B |
+| `exp_placeslowfault` | `place_native.c` |  | negative control |
 | `exp_placeverify` | `place_native.c` |  | verify |
 | `exp_placeverifyfault` | `place_native.c` |  | negative control |
 | `exp_pool3k` | `main.c` |  | other |
@@ -308,6 +319,11 @@ comment. Kinds are guessed from the name.
 | `exp_smokerecordab` | `fx_rate.c` |  | A/B |
 | `exp_smokerecordverify` | `fx_rate.c` |  | verify |
 | `exp_smokerecordverifyfault` | `fx_rate.c` |  | negative control |
+| `exp_smokestep0` | `smokestep_native.c` |  | off-switch |
+| `exp_smokestepab` | `smokestep_native.c` |  | A/B |
+| `exp_smokestepfault` | `smokestep_native.c` |  | negative control |
+| `exp_smokestepprof` | `smokestep_native.c` |  | profiling |
+| `exp_smokestepverify` | `smokestep_native.c` |  | verify |
 | `exp_smoketreecheck` | `smokedraw_native.c` |  | verify |
 | `exp_smokeverify` | `smokedraw_native.c` |  | verify |
 | `exp_smokeverifyfault1` | `smokedraw_native.c` |  | negative control |
@@ -354,5 +370,10 @@ comment. Kinds are guessed from the name.
 | `exp_waveprof` | `wavy_native.c` |  | profiling |
 | `exp_wavynative0` | `katana.c` |  | off-switch |
 | `exp_wavyverify` | `wavy_native.c` |  | verify |
+| `exp_with0` | `with_native.c` |  | off-switch |
+| `exp_withab` | `with_native.c` |  | A/B |
+| `exp_withfault` | `with_native.c` |  | negative control |
+| `exp_withprof` | `with_native.c` |  | profiling |
+| `exp_withverify` | `with_native.c` |  | verify |
 | `exp_wobblerest0` | `wobble_rest.c` |  | off-switch |
 | `exp_wobbleverify` | `wobble_rest.c` |  | verify |

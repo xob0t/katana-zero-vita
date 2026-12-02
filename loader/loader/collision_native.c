@@ -30,7 +30,12 @@ static update_fn collision_update;
 static round_fn runner_lrintf;
 static const uint8_t *compat_mode, *profile_mode;
 static bool installed;
-unsigned collision_fast_hits, collision_fallback_hits;
+#ifndef COLLISION_STUB
+extern int debugMode;
+#endif
+static int colscale_off, colscale_verify, colscale_fault, colscale_ab, colscale_ab_off;
+unsigned collision_fast_hits, collision_scaled_hits, collision_fallback_hits;
+static unsigned cs_v_ok, cs_v_bad;
 
 /* memcpy avoids aliasing CInstance/CSprite through invented C++ layouts. */
 static uint32_t word(const void *p, size_t off) {
@@ -52,10 +57,15 @@ static int bounded(float v) { return isfinite(v) && fabsf(v) < 1048576.0f; }
  * This also works for ordinary precise/rotated-rectangle sprite mask modes:
  * only bbox construction is replaced, never the narrow-phase test.
  */
-static int common_box(void *inst, Rect *out, uint32_t *flags) {
+static int common_box(void *inst, Rect *out, uint32_t *flags, int *is_scaled) {
     if (!inst || *profile_mode || word(inst, 0x70) || word(inst, 0x74) ||
-        scalar(inst, 0xac) != 0.0f || scalar(inst, 0xa4) != 1.0f ||
-        scalar(inst, 0xa8) != 1.0f)
+        scalar(inst, 0xac) != 0.0f)
+        return 0;
+    float sx = scalar(inst, 0xa4), sy = scalar(inst, 0xa8);
+    int scaled = (sx != 1.0f || sy != 1.0f);
+    if (scaled && (colscale_off || colscale_ab_off))
+        return 0;
+    if (!bounded(sx) || !bounded(sy))
         return 0;
     int draw = integer(inst, 0x88), mask = integer(inst, 0x14c);
     void *sp = sprite_data(mask >= 0 ? mask : draw);
@@ -77,13 +87,15 @@ static int common_box(void *inst, Rect *out, uint32_t *flags) {
         !bounded(r) || !bounded(b) || ox <= -1048576 || ox >= 1048576 ||
         oy <= -1048576 || oy >= 1048576) return 0;
     /* Volatile stages force the same f32 operation boundaries as VFP vmla
-     * on this ARMv7 runner. Its vmla is not a fused multiply-add.
+     * on this ARMv7 runner (f25a84..f25bc0). Its vmla is not fused.
      */
     volatile float w = r - l, h = b - t;
     volatile float dx = l - (float)ox, dy = t - (float)oy;
     volatile float ww = w + 1.0f, hh = h + 1.0f;
-    volatile float left = x + dx, right = left + ww;
-    volatile float top = y + dy, bottom = top + hh;
+    volatile float sdx = sx * dx, sww = sx * ww;
+    volatile float sdy = sy * dy, shh = sy * hh;
+    volatile float left = x + sdx, right = left + sww;
+    volatile float top = y + sdy, bottom = top + shh;
     Rect q = {left, top, right, bottom};
     if (!bounded(q.left) || !bounded(q.top) || !bounded(q.right) ||
         !bounded(q.bottom)) return 0;
@@ -102,21 +114,47 @@ static int common_box(void *inst, Rect *out, uint32_t *flags) {
     *flags = (word(inst, 0x7c) & ~(8u | 0x200u)) |
              (mode == 1 ? 0x200u : 0u);
     *out = q;
+    *is_scaled = scaled;
     return 1;
 }
 
 static void AAPCS collision_bbox(void *inst, bool update_tree) {
     Rect box, old;
     uint32_t flags;
-    if (!common_box(inst, &box, &flags)) {
+    int scaled = 0;
+    if (!common_box(inst, &box, &flags, &scaled)) {
         ++collision_fallback_hits;
         original_bbox(inst, update_tree);
         return;
     }
     memcpy(&old, (uint8_t *)inst + 0xec, sizeof(old));
+    if (colscale_verify && scaled) {
+        if (colscale_fault) box.right += 1.0f;
+        original_bbox(inst, false);
+        Rect ref;
+        memcpy(&ref, (uint8_t *)inst + 0xec, sizeof(ref));
+        uint32_t ref_flags = word(inst, 0x7c);
+        if (memcmp(&box, &ref, sizeof(box)) == 0 && flags == ref_flags) {
+            ++cs_v_ok;
+        } else {
+#ifndef COLLISION_STUB
+            if (cs_v_bad < 8)
+                debugPrintf("[COLSCALE] MISMATCH sx=%.4f sy=%.4f nat=(%.2f,%.2f,%.2f,%.2f)%08x ref=(%.2f,%.2f,%.2f,%.2f)%08x\n",
+                    scalar(inst, 0xa4), scalar(inst, 0xa8),
+                    box.left, box.top, box.right, box.bottom, flags,
+                    ref.left, ref.top, ref.right, ref.bottom, ref_flags);
+#endif
+            ++cs_v_bad;
+        }
+        ++collision_fast_hits;
+        ++collision_scaled_hits;
+        if (update_tree) collision_update(inst, &old);
+        return;
+    }
     memcpy((uint8_t *)inst + 0xec, &box, sizeof(box));
     put_word(inst, 0x7c, flags);
     ++collision_fast_hits;
+    if (scaled) ++collision_scaled_hits;
     /* Original f2608c..f260a0: update even if the box was already clean or
      * numerically equal. Preserve removal/insertion and resulting leaf order.
      */
@@ -152,6 +190,27 @@ int collision_install(void *rx, size_t rx_size) {
     original_bbox = (bbox_fn)rx;
     hook_raw(entry, (uintptr_t)collision_bbox);
     kuKernelFlushCaches((void *)entry, 8);
+#ifndef COLLISION_STUB
+    colscale_off = exp_flag("colscale0");
+    if (debugMode) {
+        colscale_verify = exp_flag("colscaleverify");
+        colscale_fault = exp_flag("colscalefault");
+        colscale_ab = exp_flag("colscaleab");
+    }
+#endif
     installed = true;
     return 1;
 }
+
+#ifndef COLLISION_STUB
+void collision_native_report(int frames) {
+    if (!installed || !frames) return;
+    if (colscale_verify || colscale_ab) {
+        debugPrintf("[COLSCALE] fast %u (scaled %u) fallback %u%s | verify ok %u mismatch %u\n",
+            collision_fast_hits, collision_scaled_hits, collision_fallback_hits,
+            colscale_ab ? (colscale_ab_off ? " | A/B off" : " | A/B on") : "",
+            cs_v_ok, cs_v_bad);
+    }
+    if (colscale_ab) colscale_ab_off = !colscale_ab_off;
+}
+#endif
