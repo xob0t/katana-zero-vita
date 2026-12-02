@@ -674,7 +674,7 @@ void psych_fix_install(gml_func_entry *table) {
 	extern int psych_petal_install(gml_func_entry *table, int native);
 	extern int psych_petals;
 	int petal_native = !exp_flag("psychpetal0");
-	int petal = (petal_native || psych_petals != 1) && psych_petal_install(table, petal_native) && petal_native;
+	int petal = psych_petal_install(table, petal_native) && petal_native;
 	debugPrintf("psychiatrist fight: native ground Draw %s, native rose petal Draw %s\n", ground ? "installed" : "NOT installed",
 		petal ? "installed" : "NOT installed");
 	lazy_ok = !exp_flag("psychlazy0") && lazy_install(table);
@@ -708,6 +708,8 @@ void psych_fix_install(gml_func_entry *table) {
 void psych_fix_late_install(void) {
 	extern void psych_ground_late_install(void);
 	psych_ground_late_install();
+	extern void psych_petal_late_install(void);
+	psych_petal_late_install();
 	if (!lazy_ok) { // else lazy_install took them from the GOT slots
 		real_set_target = (set_target_fn)so_symbol(&yoyoloader_mod, "_Z24YYGML_surface_set_targetii");
 		real_reset_target = (reset_target_fn)so_symbol(&yoyoloader_mod, "_Z26YYGML_surface_reset_targetv");
