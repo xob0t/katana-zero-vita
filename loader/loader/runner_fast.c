@@ -32,15 +32,33 @@
  *    sequence or skeleton sprite: the same float operations in the same order (vmla = multiply, round, add), GetFPS's
  *    cached value read directly (the runner's GetFPS when there is none), the wrap into [0, image_number) with the
  *    animation end event. Sprite lookups are Sprite_Data's (checked against it for every sprite at the first call).
+ * 4. Draw dispatch (exp_rfdraw0 off). Native ExecuteDrawEvent + DrawLayerInstanceElement:
+ *    - ExecuteDrawEvent walks all layers and all ~400+ active instances on every draw sub-event pass (Draw Begin 72,
+ *      Draw End 73, Draw GUI 64, etc.) whenever obj_numb_event > 1, even though only ~1-15 instances have handlers.
+ *      The native caches the CObjectGM* and compiled CEvent for each object in obj_has_event[type][number], collects
+ *      only the active instances of those objects, skips empty passes and empty layers completely, fires solo-layer
+ *      candidates directly, and uses a direct 1-byte table lookup on multi-candidate layers (re-scanning candidates
+ *      after any fired event so live depth/visibility/activation mutations stay exact). Layer scripts, shaders,
+ *      effects, custom views and single-object passes fall back to the runner.
+ *    - DrawLayerInstanceElement uses a direct object_index-indexed table for Draw_0 (no has_cache/ev_cache hashing or
+ *      collisions), dispatches compiled Draw_0 inline, and uses verified inline sprite_data for default sprite draws.
+ * 5. Step dispatch (exp_rfstep0 off). Native HandleStep caches the CObjectGM* and compiled CEvent for every object in
+ *    obj_has_event[3][step_num] (avoiding ~700+ g_ObjectHash probes and ~400 ev_cache lookups per frame), with
+ *    software prefetching on obj->m_pInstances, while preserving exact object/instance order and created_before checks.
  *
- * Switches: exp_runnerfast0 (all off), exp_rfdispatch0, exp_rfmove0, exp_rfanim0. exp_runnerfastverify: the caches
- * are compared with fresh lookups on every call, skipped movement runs the original calls and is compared byte for
- * byte, and the animation is computed natively and then run by the original and compared; [RUNNERFAST] verify counts
- * must stay 0 mismatches. exp_rfab (all three) or exp_rfabdispatch / exp_rfabmove / exp_rfabanim: in-run A/B, the fast
- * paths off in every other report window. exp_rfprof: time spent in HandleInstanceMovement and Instance_Animate per
- * window. Report line [RUNNERFAST] (debugMode).
+ * Switches: exp_runnerfast0 (all off), exp_rfdispatch0, exp_rfmove0, exp_rfanim0, exp_rfdraw0, exp_rfstep0.
+ * exp_runnerfastverify: the caches are compared with fresh lookups on every call, skipped movement runs the original
+ * calls and is compared byte for byte, animation is compared with the original, ExecuteDrawEvent and HandleStep are
+ * checked in lockstep against reference shadow cursors (exact (instance, type, number) order and GR_Depth), and
+ * DrawLayerInstanceElement checks its table against fresh HasEventRecursive/GetEventRecursive/Sprite_Data;
+ * [RUNNERFAST] verify counts must stay 0 mismatches. exp_rfdrawfault: negative control that skips one candidate in
+ * ExecuteDrawEvent so verify must report mismatches. exp_rfab (all five) or exp_rfabdispatch / exp_rfabmove /
+ * exp_rfabanim / exp_rfabdraw / exp_rfabstep: in-run A/B, the fast paths off in every other report window. exp_rfprof:
+ * time spent in HandleInstanceMovement, Instance_Animate, ExecuteDrawEvent, DrawLayerInstanceElement and HandleStep
+ * per window. Report line [RUNNERFAST] (debugMode).
  */
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <kubridge.h>
 #include <psp2/kernel/processmgr.h>
@@ -68,10 +86,19 @@ typedef void ABI (*setpos_fn)(void *inst, float x, float y);
 typedef int ABI (*move_fn)(int arg);
 typedef double ABI (*fps_fn)(void *timer);
 typedef void *ABI (*sprite_fn)(int index);
+typedef void ABI (*exec_draw_fn)(void *rect, int type, int number, uint32_t layer_mask);
+typedef int ABI (*draw_inst_fn)(void *rect, void *layer, void *el);
+typedef void ABI (*handle_step_fn)(int step_num);
+typedef void ABI (*void_fn)(void);
+typedef void ABI (*float_fn)(float v);
+typedef void *ABI (*get_layer_fn)(void *room, int id);
+typedef void ABI (*spr_draw_fn)(void *spr, void *inst);
 
 // ELF addresses in APK 1.1.10
 enum {
 	A_HANDLE_STEP = 0xf74e5c,
+	A_EXEC_DRAW = 0xeefd98,
+	A_DRAW_INST = 0xef1074,
 	A_DEPTH = 0x4e5f520,
 	VENEER_PERFORM = 0x19f1160,   // linker veneers the original call sites branch to (patch_plt_calls.py makes most
 	VENEER_HAS_EVENT = 0x19fb770, // of them direct calls)
@@ -88,35 +115,90 @@ static fps_fn get_fps_fn;
 static sprite_fn sprite_data_fn, sprite_exists_fn;
 static inst_fn orig_animate;
 static move_fn orig_move;
+static exec_draw_fn orig_exec_draw;
+static draw_inst_fn orig_draw_inst;
+static handle_step_fn orig_handle_step;
+static void_fn dirty_room_extents;
+static float_fn gr_3d_set_depth;
+static get_layer_fn get_layer_from_id;
+static spr_draw_fn sprite_draw_fn, sprite_draw_simple_fn;
 
-static void **object_hash, **run_room;
+static void **object_hash, **run_room, **script_instance, **ms_draw_instance;
 static int *new_room, *cur_object, *cur_type, *cur_number, *depth, *n_sprites;
-static uint8_t *argument_relative, *code_error, *profile_flag;
-static char *game_timer, *sprite_items;
+static int32_t *obj_numb_event;
+static uint8_t *argument_relative, *code_error, *profile_flag, *force_depth;
+static float *forced_depth, *gr_depth;
+static char *game_timer, *sprite_items, *g_room_extents, *obj_has_event;
 static int64_t *create_counter;
 
 int rf_verify, rf_ab_dispatch, rf_ab_move, rf_ab_anim, rf_prof;
+static int rf_ab_draw, rf_ab_step, rf_draw_fault;
 static uint32_t rf_move_us, rf_anim_us, rf_move_frames, rf_anim_calls;
-static int disp_on, move_on, anim_on;     // installed
+static uint32_t rf_draw_us, rf_draw_calls, rf_drawinst_us, rf_drawinst_calls, rf_step_us, rf_step_calls;
+static int disp_on, move_on, anim_on, draw_on, draw_inst_on, step_on, bypass_ok; // installed
 int runner_fast_anim_on;                   // combat30.c: the native animation runs twice at 30 ticks/s
-static volatile int disp_off, move_off, anim_off; // A/B windows
+static volatile int disp_off, move_off, anim_off, draw_off, step_off; // A/B windows
 static int anim_checked;                  // sprite lookup self-check: 0 not yet, 1 passed, -1 failed
 
 unsigned rf_disp_fast, rf_disp_none, rf_disp_slow, rf_disp_fallback, rf_has_hit, rf_has_miss;
 unsigned rf_move_skip, rf_move_setpos, rf_move_full, rf_move_orig;
 unsigned rf_anim_native, rf_anim_fallback;
+static unsigned rf_draw_skip_empty, rf_draw_skip_none, rf_draw_layers_skip, rf_draw_layers_walk,
+	rf_draw_ev_direct, rf_draw_ev_walk, rf_draw_fallback, rf_draw_orig;
+static unsigned rf_drawinst_ev, rf_drawinst_spr, rf_drawinst_orig;
+static unsigned rf_step_fast, rf_step_orig;
 unsigned rf_v_event, rf_v_event_bad, rf_v_has, rf_v_has_bad, rf_v_move, rf_v_move_bad, rf_v_anim, rf_v_anim_bad,
 	rf_v_anim_skipped;
+static unsigned rf_v_draw_passes, rf_v_draw, rf_v_draw_bad, rf_v_drawinst, rf_v_drawinst_bad,
+	rf_v_step_passes, rf_v_step, rf_v_step_bad;
 static unsigned rf_v_first_bad_line;
 
 // --- caches ---
 
 #define EV_SLOTS 4096
 #define HAS_SLOTS 4096
+#define OBJ_TABLE_MAX 2048
+#define DRAW_LIST_MAX 16
+#define DRAW_CAND_MAX 64
 typedef struct { uint32_t key; void *event; } ev_slot;
 typedef struct { void *object; uint32_t tn; int has; } has_slot;
+typedef struct {
+	char *obj;
+	void **event;
+	void *fn;
+	int32_t form;
+	int32_t ev_obj;
+	int32_t obj_id;
+} rf_obj_ev;
+typedef struct {
+	char *obj;
+	void **event;
+	void *fn;
+	int32_t form;
+	int32_t ev_obj;
+	uint8_t has;
+} rf_draw0_slot;
+typedef struct {
+	int key;
+	int valid;
+	int count;
+	int cap;
+	int slot_valid;
+	rf_obj_ev *objs;
+	uint8_t slot_plus1[OBJ_TABLE_MAX];
+} rf_draw_list;
+typedef struct {
+	int valid;
+	int count;
+	int cap;
+	rf_obj_ev *objs;
+} rf_step_list;
+
 static ev_slot ev_cache[EV_SLOTS];
 static has_slot has_cache[HAS_SLOTS];
+static rf_draw0_slot draw0_table[OBJ_TABLE_MAX];
+static rf_draw_list draw_lists[DRAW_LIST_MAX];
+static rf_step_list step_lists[3];
 static void *cache_room;
 
 static inline void cache_check_room(void) {
@@ -124,8 +206,19 @@ static inline void cache_check_room(void) {
 	if (room != cache_room) {
 		memset(ev_cache, 0, sizeof(ev_cache));
 		memset(has_cache, 0, sizeof(has_cache));
+		memset(draw0_table, 0, sizeof(draw0_table));
+		for (int i = 0; i < DRAW_LIST_MAX; i++)
+			draw_lists[i].valid = 0;
+		for (int i = 0; i < 3; i++)
+			step_lists[i].valid = 0;
 		cache_room = room;
 	}
+}
+
+static inline int32_t *obj_has_event_ids(int type, int number) {
+	int32_t *p;
+	memcpy(&p, obj_has_event + ((uint32_t)type << 11) + ((uint32_t)number << 3) + 4, sizeof(p));
+	return p;
 }
 
 // The runner's g_ObjectHash lookup (HandleStep, Perform_Event_Object_ASync): buckets of 8 bytes, chained nodes
@@ -466,6 +559,848 @@ static void ABI fast_animate(char *inst) {
 	rf_anim_calls++;
 }
 
+// --- 4. draw dispatch (ExecuteDrawEvent + DrawLayerInstanceElement) ---
+
+static void fill_obj_ev(rf_obj_ev *e, int32_t obj_id, char *obj, int type, int number) {
+	e->obj = obj;
+	e->obj_id = obj_id;
+	e->event = NULL;
+	e->fn = NULL;
+	e->form = 0;
+	e->ev_obj = 0;
+	if (!obj)
+		return;
+	void **ev = (void **)get_event(obj, type, number);
+	e->event = ev;
+	if (!ev)
+		return;
+	e->ev_obj = (int)(intptr_t)ev[1];
+	char *code = (char *)ev[0];
+	if (code) {
+		char *entry = PTR(code, 0x64);
+		if (U32(code, 8) - 1 < 2 && entry) {
+			e->fn = PTR(entry, 4);
+			e->form = I32(code, 0x6c);
+		}
+	}
+}
+
+static inline void dispatch_known(char *inst, int type, int number, const rf_obj_ev *e) {
+	if (!bypass_ok || !disp_on || disp_off || !e->fn || I32(inst, 0x50) != 1 || !*run_room || *new_room != -1 ||
+			*depth >= 0x20 || I32(inst, 0x84) != e->obj_id) {
+		orig_perform(inst, inst, type, number);
+		return;
+	}
+	int d = *depth;
+	*depth = d + 1;
+	int saved_object = *cur_object, saved_type = *cur_type, saved_number = *cur_number;
+	*cur_type = type;
+	*cur_object = e->ev_obj;
+	*cur_number = number;
+	uint8_t relative = *argument_relative;
+	*argument_relative = 0;
+	*code_error = 0;
+	RV result = {0, 0, 0};
+	if (e->form == 1)
+		((code_fn)e->fn)(inst, inst, &result, 0, 0);
+	else
+		((code2_fn)e->fn)(inst, inst, e->form, &result);
+	*argument_relative = relative;
+	*cur_type = saved_type;
+	*cur_object = saved_object;
+	*cur_number = saved_number;
+	*depth = *depth - 1;
+}
+
+static inline int layer_is_special(const char *layer) {
+	if (U32(layer, 0x44) == 2 || I32(layer, 0x84) != -1)
+		return 1;
+	return ((U32(layer, 0x7c) & 0xffffffu) != 5u) && (*(const uint8_t *)(layer + 0x6c) != 0);
+}
+
+static inline void set_layer_depth(const char *layer) {
+	if (*force_depth)
+		*gr_depth = *forced_depth;
+	else
+		gr_3d_set_depth((float)I32(layer, 4));
+}
+
+static inline float shadow_layer_depth(const char *layer) {
+	if (*force_depth)
+		return *forced_depth;
+	float d = (float)I32(layer, 4);
+	if (d < -16000.0f)
+		d = -16000.0f;
+	if (d > 16000.0f)
+		d = 16000.0f;
+	return d;
+}
+
+static rf_draw_list *get_draw_list(int type, int number, int n) {
+	int key = (type << 8) | number;
+	rf_draw_list *dl = NULL;
+	for (int i = 0; i < DRAW_LIST_MAX; i++) {
+		if (draw_lists[i].key == key) {
+			dl = &draw_lists[i];
+			break;
+		}
+		if (!draw_lists[i].key && !dl)
+			dl = &draw_lists[i];
+	}
+	if (!dl)
+		return NULL;
+	if (dl->key == key && dl->valid && dl->count == n)
+		return dl;
+	if (dl->cap < n) {
+		rf_obj_ev *buf = (rf_obj_ev *)realloc(dl->objs, (size_t)n * sizeof(rf_obj_ev));
+		if (!buf)
+			return NULL;
+		dl->objs = buf;
+		dl->cap = n;
+	}
+	int32_t *ids = obj_has_event_ids(type, number);
+	if (!ids)
+		return NULL;
+	int slot_ok = (n <= 254);
+	if (slot_ok)
+		memset(dl->slot_plus1, 0, sizeof(dl->slot_plus1));
+	for (int i = 0; i < n; i++) {
+		int32_t id = ids[i];
+		char *obj = (char *)object_by_index(id);
+		fill_obj_ev(&dl->objs[i], id, obj, type, number);
+		if (slot_ok && (unsigned)id < OBJ_TABLE_MAX) {
+			if (dl->slot_plus1[id])
+				slot_ok = 0;
+			else
+				dl->slot_plus1[id] = (uint8_t)(i + 1);
+		}
+	}
+	dl->key = key;
+	dl->count = n;
+	dl->slot_valid = slot_ok;
+	dl->valid = 1;
+	return dl;
+}
+
+static void collect_draw_cands(const rf_draw_list *dl, char **cands, int32_t *cand_layers,
+		const rf_obj_ev **cand_evs, int *n_cands, int *cand_overflow,
+		int *any_head_active, char **single_inst) {
+	int nc = 0, ov = 0, active = 0;
+	char *single = NULL;
+	int n = dl->count;
+	const rf_obj_ev *objs = dl->objs;
+	for (int i = 0; i < n; i++) {
+		char *obj = objs[i].obj;
+		if (!obj)
+			continue;
+		char *node = PTR(obj, 0x38);
+		if (!node)
+			continue;
+		char *head = PTR(node, 8);
+		if (!head)
+			continue;
+		if ((U32(head, 0x7c) & 0x100001u) == 0) {
+			active = 1;
+			if (n == 1) {
+				char *nxt = PTR(node, 0);
+				if (!nxt || !PTR(nxt, 8))
+					single = head;
+			}
+		}
+		for (; node; node = PTR(node, 0)) {
+			char *inst = PTR(node, 8);
+			if (!inst)
+				break;
+			if ((U32(inst, 0x7c) & 0x100003u) == 0 && PTR(inst, 0x68)) {
+				if (nc < DRAW_CAND_MAX) {
+					cands[nc] = inst;
+					cand_layers[nc] = I32(inst, 0x148);
+					cand_evs[nc] = &objs[i];
+					nc++;
+				} else {
+					ov = 1;
+				}
+			}
+		}
+	}
+	*n_cands = nc;
+	*cand_overflow = ov;
+	*any_head_active = active;
+	*single_inst = single;
+}
+
+// Lockstep reference cursor mirroring ExecuteDrawEvent (0xeefd98) instruction-for-instruction
+typedef struct {
+	int stage; // 1 = single_inst, 2 = layer_loop, 3 = done
+	int type, number;
+	uint32_t layer_mask;
+	char *single_inst;
+	char *layer;
+	char *cur_layer;
+	char *el;
+	char *prev_el;
+	int in_layer;
+	float expected_depth;
+	int depth_written;
+	int layer_fired;
+} draw_shadow_t;
+
+static void draw_shadow_init(draw_shadow_t *sh, int type, int number, uint32_t layer_mask) {
+	memset(sh, 0, sizeof(*sh));
+	sh->type = type;
+	sh->number = number;
+	sh->layer_mask = layer_mask;
+	sh->expected_depth = *gr_depth;
+	if (!*script_instance) {
+		int n = obj_numb_event[(type << 8) + number];
+		if (n < 1) {
+			sh->stage = 3;
+			return;
+		}
+		int32_t *ids = obj_has_event_ids(type, number);
+		int any_active = 0;
+		char *single = NULL;
+		for (int i = 0; i < n; i++) {
+			char *obj = (char *)object_by_index(ids[i]);
+			if (!obj)
+				continue;
+			char *node = PTR(obj, 0x38);
+			if (!node)
+				continue;
+			char *inst = PTR(node, 8);
+			if (!inst)
+				continue;
+			if ((U32(inst, 0x7c) & 0x100001u) != 0)
+				continue;
+			if (n == 1) {
+				char *nxt = PTR(node, 0);
+				any_active = 1;
+				if (!nxt || !PTR(nxt, 8)) {
+					single = inst;
+					continue;
+				}
+			}
+			any_active = 1;
+			if (!single) {
+				sh->stage = 2;
+				sh->layer = *run_room ? PTR(*run_room, 0xa8) : NULL;
+				return;
+			}
+		}
+		if (!any_active) {
+			sh->stage = 3;
+			return;
+		}
+		if (single) {
+			sh->stage = 1;
+			sh->single_inst = single;
+			return;
+		}
+	}
+	sh->stage = 2;
+	sh->layer = *run_room ? PTR(*run_room, 0xa8) : NULL;
+}
+
+static int draw_shadow_next(draw_shadow_t *sh, char **out_inst, float *out_depth, int *check_depth) {
+	if (sh->stage == 3)
+		return 0;
+	if (sh->stage == 1) {
+		sh->stage = 3;
+		char *inst = sh->single_inst;
+		char *layer = *run_room ? (char *)get_layer_from_id(*run_room, I32(inst, 0x148)) : NULL;
+		if (!layer || !*(uint8_t *)(layer + 0x18) || !(U32(layer, 0x44) & sh->layer_mask))
+			return 0;
+		if ((U32(inst, 0x7c) & 0x100013u) == 0x10u && PTR(inst, 0x68) &&
+				orig_has(PTR(inst, 0x68), sh->type, sh->number)) {
+			sh->expected_depth = shadow_layer_depth(layer);
+			sh->depth_written = 1;
+			sh->layer_fired = 1;
+			*out_inst = inst;
+			*out_depth = sh->expected_depth;
+			*check_depth = 1;
+			return 1;
+		}
+		return 0;
+	}
+	for (;;) {
+		if (!sh->in_layer) {
+			while (sh->layer) {
+				char *l = sh->layer;
+				if (*(uint8_t *)(l + 0x18) && (U32(l, 0x44) & sh->layer_mask)) {
+					sh->cur_layer = l;
+					sh->expected_depth = shadow_layer_depth(l);
+					sh->depth_written = 1;
+					sh->layer_fired = 0;
+					sh->el = PTR(l, 0x8c);
+					sh->prev_el = NULL;
+					sh->in_layer = 1;
+					break;
+				}
+				sh->layer = PTR(l, 0xa0);
+			}
+			if (!sh->in_layer) {
+				sh->stage = 3;
+				return 0;
+			}
+		}
+		if (sh->prev_el) {
+			sh->el = PTR(sh->prev_el, 0x14);
+			sh->prev_el = NULL;
+		}
+		while (sh->el) {
+			char *el = sh->el;
+			if (I32(el, 0) != 2) {
+				sh->el = NULL;
+				break;
+			}
+			char *inst = PTR(el, 0x20);
+			if (!inst) {
+				sh->el = PTR(el, 0x14);
+				continue;
+			}
+			uint32_t flags = U32(inst, 0x7c);
+			if (flags & 2u) {
+				sh->el = NULL;
+				break;
+			}
+			if ((flags & 0x100011u) != 0x10u) {
+				sh->el = PTR(el, 0x14);
+				continue;
+			}
+			char *obj = PTR(inst, 0x68);
+			if (!obj || !orig_has(obj, sh->type, sh->number)) {
+				sh->el = PTR(el, 0x14);
+				continue;
+			}
+			sh->prev_el = el;
+			*out_inst = inst;
+			*out_depth = sh->expected_depth;
+			*check_depth = !sh->layer_fired;
+			sh->layer_fired = 1;
+			return 1;
+		}
+		sh->in_layer = 0;
+		sh->layer = PTR(sh->cur_layer, 0xa0);
+	}
+}
+
+static void verify_draw_fire(draw_shadow_t *sh, char *inst, float cur_depth, unsigned line) {
+	rf_v_draw++;
+	char *ref_inst = NULL;
+	float ref_depth = 0.0f;
+	int check_depth = 0;
+	if (!draw_shadow_next(sh, &ref_inst, &ref_depth, &check_depth)) {
+		rf_v_draw_bad++;
+		if (!rf_v_first_bad_line)
+			rf_v_first_bad_line = line;
+		return;
+	}
+	if (ref_inst != inst || (check_depth && memcmp(&cur_depth, &ref_depth, 4) != 0)) {
+		rf_v_draw_bad++;
+		if (!rf_v_first_bad_line)
+			rf_v_first_bad_line = line;
+		if (rf_draw_fault) {
+			while (ref_inst && ref_inst != inst) {
+				orig_perform(ref_inst, ref_inst, sh->type, sh->number);
+				if (!draw_shadow_next(sh, &ref_inst, &ref_depth, &check_depth))
+					break;
+			}
+		}
+	}
+}
+
+static void verify_draw_end(draw_shadow_t *sh, float cur_depth, unsigned line) {
+	char *ref_inst = NULL;
+	float ref_depth = 0.0f;
+	int check_depth = 0;
+	while (draw_shadow_next(sh, &ref_inst, &ref_depth, &check_depth)) {
+		rf_v_draw_bad++;
+		if (!rf_v_first_bad_line)
+			rf_v_first_bad_line = line;
+		if (rf_draw_fault)
+			orig_perform(ref_inst, ref_inst, sh->type, sh->number);
+		else
+			break;
+	}
+	if (!rf_draw_fault && sh->depth_written && !sh->layer_fired &&
+			memcmp(&cur_depth, &sh->expected_depth, 4) != 0) {
+		rf_v_draw_bad++;
+		if (!rf_v_first_bad_line)
+			rf_v_first_bad_line = line;
+	}
+}
+
+static void fast_exec_draw_body(void *rect, int type, int number, uint32_t layer_mask) {
+	if (draw_off || !bypass_ok) {
+		rf_draw_orig++;
+		orig_exec_draw(rect, type, number, layer_mask);
+		return;
+	}
+	memcpy(g_room_extents, rect, 16);
+	dirty_room_extents();
+	if (*script_instance || (unsigned)type > 15 || (unsigned)number > 255) {
+		rf_draw_fallback++;
+		orig_exec_draw(rect, type, number, layer_mask);
+		return;
+	}
+	int n = obj_numb_event[(type << 8) + number];
+	if (n < 1) {
+		if (rf_verify)
+			rf_v_draw_passes++;
+		rf_draw_skip_empty++;
+		return;
+	}
+	cache_check_room();
+	rf_draw_list *dl = get_draw_list(type, number, n);
+	if (!dl) {
+		rf_draw_fallback++;
+		orig_exec_draw(rect, type, number, layer_mask);
+		return;
+	}
+	char *cands[DRAW_CAND_MAX];
+	int32_t cand_layers[DRAW_CAND_MAX];
+	const rf_obj_ev *cand_evs[DRAW_CAND_MAX];
+	int n_cands = 0, cand_overflow = 0, any_head_active = 0;
+	char *single_inst = NULL;
+	collect_draw_cands(dl, cands, cand_layers, cand_evs, &n_cands, &cand_overflow, &any_head_active, &single_inst);
+	if (!any_head_active) {
+		if (rf_verify) {
+			draw_shadow_t sh;
+			rf_v_draw_passes++;
+			draw_shadow_init(&sh, type, number, layer_mask);
+			if (sh.stage != 3) {
+				rf_v_draw_bad++;
+				if (!rf_v_first_bad_line)
+					rf_v_first_bad_line = __LINE__;
+			}
+		}
+		rf_draw_skip_none++;
+		return;
+	}
+	if (single_inst) {
+		rf_draw_fallback++;
+		orig_exec_draw(rect, type, number, layer_mask);
+		return;
+	}
+	char *room = *run_room;
+	if (!room)
+		return;
+	char *first_layer = PTR(room, 0xa8);
+	if (!first_layer)
+		return;
+
+	draw_shadow_t sh;
+	if (rf_verify) {
+		rf_v_draw_passes++;
+		draw_shadow_init(&sh, type, number, layer_mask);
+	}
+	// Negative fault control: deliberately omit the first candidate on Draw GUI (64) or Draw End (73)
+	char *fault_skip = NULL;
+	if (rf_draw_fault && type == 8 && (number == 64 || number == 73) && n_cands > 0) {
+		fault_skip = cands[0];
+		cand_layers[0] = (int32_t)0x7fffffff;
+	}
+
+	char *last_vis_layer = NULL;
+	char *last_depth_layer = NULL;
+	int fired_any = 0;
+	int need_refresh = 0;
+
+	for (char *layer = first_layer; layer; layer = PTR(layer, 0xa0)) {
+		if (!*(uint8_t *)(layer + 0x18) || !(U32(layer, 0x44) & layer_mask))
+			continue;
+		if (layer_is_special(layer)) {
+			if (!fired_any) {
+				rf_draw_fallback++;
+				orig_exec_draw(rect, type, number, layer_mask);
+				return;
+			}
+		}
+		last_vis_layer = layer;
+		if (need_refresh) {
+			int dummy_active = 0;
+			char *dummy_single = NULL;
+			collect_draw_cands(dl, cands, cand_layers, cand_evs, &n_cands, &cand_overflow, &dummy_active, &dummy_single);
+			if (fault_skip) {
+				for (int j = 0; j < n_cands; j++)
+					if (cands[j] == fault_skip)
+						cand_layers[j] = (int32_t)0x7fffffff;
+			}
+			need_refresh = 0;
+		}
+		int32_t lid = I32(layer, 0);
+		int hits = 0, hit_idx = -1;
+		if (!cand_overflow) {
+			for (int j = 0; j < n_cands; j++) {
+				if (cand_layers[j] == lid) {
+					hits++;
+					hit_idx = j;
+				}
+			}
+			if (hits == 0) {
+				rf_draw_layers_skip++;
+				continue;
+			}
+		}
+		// Before firing the first event, confirm no remaining visible matching layer has a shader/effect/view
+		if (!fired_any) {
+			int later_special = 0;
+			for (char *nl = PTR(layer, 0xa0); nl; nl = PTR(nl, 0xa0)) {
+				if (*(uint8_t *)(nl + 0x18) && (U32(nl, 0x44) & layer_mask) && layer_is_special(nl)) {
+					later_special = 1;
+					break;
+				}
+			}
+			if (later_special) {
+				rf_draw_fallback++;
+				orig_exec_draw(rect, type, number, layer_mask);
+				return;
+			}
+		}
+		char *el = PTR(layer, 0x8c);
+		if (!cand_overflow && hits == 1 && el && I32(el, 0) == 2 && PTR(el, 0x20) == cands[hit_idx]) {
+			char *inst = cands[hit_idx];
+			uint32_t flags = U32(inst, 0x7c);
+			if (!(flags & 2u) && (flags & 0x100011u) == 0x10u && PTR(inst, 0x68)) {
+				set_layer_depth(layer);
+				last_depth_layer = layer;
+				if (rf_verify)
+					verify_draw_fire(&sh, inst, *gr_depth, __LINE__);
+				rf_draw_ev_direct++;
+				fired_any = 1;
+				dispatch_known(inst, type, number, cand_evs[hit_idx]);
+				need_refresh = 1;
+			}
+			if (!need_refresh || !PTR(el, 0x14))
+				continue;
+			el = PTR(el, 0x14);
+		}
+		rf_draw_layers_walk++;
+		for (; el; el = PTR(el, 0x14)) {
+			if (I32(el, 0) != 2)
+				break;
+			char *inst = PTR(el, 0x20);
+			if (!inst)
+				continue;
+			uint32_t flags = U32(inst, 0x7c);
+			if (flags & 2u)
+				break;
+			if ((flags & 0x100011u) != 0x10u)
+				continue;
+			if (inst == fault_skip)
+				continue;
+			char *obj = PTR(inst, 0x68);
+			if (!obj)
+				continue;
+			int idx = I32(inst, 0x84);
+			const rf_obj_ev *ev = NULL;
+			if (dl->slot_valid && (unsigned)idx < OBJ_TABLE_MAX) {
+				uint8_t sp1 = dl->slot_plus1[idx];
+				if (!sp1)
+					continue;
+				ev = &dl->objs[sp1 - 1];
+				if (ev->obj != obj) {
+					if (!orig_has(obj, type, number))
+						continue;
+					ev = NULL;
+				}
+			} else {
+				if (!orig_has(obj, type, number))
+					continue;
+			}
+			if (last_depth_layer != layer) {
+				set_layer_depth(layer);
+				last_depth_layer = layer;
+			}
+			if (rf_verify)
+				verify_draw_fire(&sh, inst, *gr_depth, __LINE__);
+			rf_draw_ev_walk++;
+			fired_any = 1;
+			if (ev)
+				dispatch_known(inst, type, number, ev);
+			else
+				orig_perform(inst, inst, type, number);
+			need_refresh = 1;
+		}
+	}
+	if (last_vis_layer && last_depth_layer != last_vis_layer)
+		set_layer_depth(last_vis_layer);
+	if (rf_verify)
+		verify_draw_end(&sh, *gr_depth, __LINE__);
+}
+
+static void ABI fast_exec_draw(void *rect, int type, int number, uint32_t layer_mask) {
+	if (!rf_prof) {
+		fast_exec_draw_body(rect, type, number, layer_mask);
+		return;
+	}
+	uint32_t t0 = sceKernelGetProcessTimeLow();
+	fast_exec_draw_body(rect, type, number, layer_mask);
+	rf_draw_us += sceKernelGetProcessTimeLow() - t0;
+	rf_draw_calls++;
+}
+
+static int fast_draw_inst_body(void *rect, void *layer, void *el) {
+	if (draw_off || !bypass_ok) {
+		rf_drawinst_orig++;
+		return orig_draw_inst(rect, layer, el);
+	}
+	char *inst = PTR(el, 0x20);
+	if (!inst)
+		return 0;
+	uint32_t flags = U32(inst, 0x7c);
+	if ((flags & 0x100013u) != 0x10u || (flags & 0x1800000u) == 0x1800000u)
+		return (flags & 2u) ? 1 : 0;
+	char *obj = PTR(inst, 0x68);
+	if (!obj)
+		return 0;
+	cache_check_room();
+	int idx = I32(inst, 0x84);
+	if ((unsigned)idx >= OBJ_TABLE_MAX) {
+		rf_drawinst_orig++;
+		return orig_draw_inst(rect, layer, el);
+	}
+	rf_draw0_slot *s = &draw0_table[idx];
+	if (s->obj != obj) {
+		s->has = orig_has(obj, 8, 0) != 0;
+		s->event = NULL;
+		s->fn = NULL;
+		s->form = 0;
+		s->ev_obj = 0;
+		if (s->has) {
+			void **ev = (void **)get_event(obj, 8, 0);
+			s->event = ev;
+			if (ev) {
+				s->ev_obj = (int)(intptr_t)ev[1];
+				char *code = (char *)ev[0];
+				if (code) {
+					char *entry = PTR(code, 0x64);
+					if (U32(code, 8) - 1 < 2 && entry) {
+						s->fn = PTR(entry, 4);
+						s->form = I32(code, 0x6c);
+					}
+				}
+			}
+		}
+		s->obj = obj;
+	}
+	if (rf_verify) {
+		rf_v_drawinst++;
+		int ref_has = orig_has(obj, 8, 0) != 0;
+		int bad = (s->has != ref_has);
+		if (!bad && s->has)
+			bad = (s->event != event_fresh(idx, 8, 0));
+		if (!bad && !s->has) {
+			if (!anim_checked) {
+				anim_checked = sprite_check();
+				debugPrintf("[RUNNERFAST] sprite lookup check: %s\n",
+					anim_checked > 0 ? "passed" : "FAILED, animation fast path off");
+			}
+			if (anim_checked > 0) {
+				int spr_idx = I32(inst, 0x88);
+				bad = (sprite_data(spr_idx) != (char *)sprite_data_fn(spr_idx));
+			}
+		}
+		if (bad) {
+			rf_v_drawinst_bad++;
+			if (!rf_v_first_bad_line)
+				rf_v_first_bad_line = __LINE__;
+		}
+	}
+	if (s->has) {
+		rf_drawinst_ev++;
+		*ms_draw_instance = inst;
+		rf_obj_ev tmp = {obj, s->event, s->fn, s->form, s->ev_obj, idx};
+		dispatch_known(inst, 8, 0, &tmp);
+		*ms_draw_instance = NULL;
+		return 0;
+	}
+	rf_drawinst_spr++;
+	if (!anim_checked) {
+		anim_checked = sprite_check();
+		debugPrintf("[RUNNERFAST] sprite lookup check: %s\n",
+			anim_checked > 0 ? "passed" : "FAILED, animation fast path off");
+	}
+	int spr_idx = I32(inst, 0x88);
+	char *spr = (anim_checked > 0) ? sprite_data(spr_idx) : (char *)sprite_data_fn(spr_idx);
+	if (spr) {
+		if (flags & 0x4000u)
+			sprite_draw_simple_fn(spr, inst);
+		else
+			sprite_draw_fn(spr, inst);
+	}
+	return 0;
+}
+
+static int ABI fast_draw_inst(void *rect, void *layer, void *el) {
+	if (!rf_prof)
+		return fast_draw_inst_body(rect, layer, el);
+	uint32_t t0 = sceKernelGetProcessTimeLow();
+	int r = fast_draw_inst_body(rect, layer, el);
+	rf_drawinst_us += sceKernelGetProcessTimeLow() - t0;
+	rf_drawinst_calls++;
+	return r;
+}
+
+// --- 5. step dispatch (HandleStep) ---
+
+static rf_step_list *get_step_list(int step_num, int n) {
+	rf_step_list *sl = &step_lists[step_num];
+	if (sl->valid && sl->count == n)
+		return sl;
+	if (sl->cap < n) {
+		rf_obj_ev *buf = (rf_obj_ev *)realloc(sl->objs, (size_t)n * sizeof(rf_obj_ev));
+		if (!buf)
+			return NULL;
+		sl->objs = buf;
+		sl->cap = n;
+	}
+	int32_t *ids = obj_has_event_ids(3, step_num);
+	if (!ids)
+		return NULL;
+	for (int i = 0; i < n; i++) {
+		int32_t id = ids[i];
+		char *obj = (char *)object_by_index(id);
+		fill_obj_ev(&sl->objs[i], id, obj, 3, step_num);
+	}
+	sl->count = n;
+	sl->valid = 1;
+	return sl;
+}
+
+typedef struct {
+	int step_num;
+	int n;
+	int idx;
+	int64_t before;
+	int32_t *ids;
+	char *node;
+} step_shadow_t;
+
+static void step_shadow_init(step_shadow_t *sh, int step_num, int n, int64_t before) {
+	sh->step_num = step_num;
+	sh->n = n;
+	sh->idx = 0;
+	sh->before = before;
+	sh->ids = obj_has_event_ids(3, step_num);
+	sh->node = NULL;
+}
+
+static int step_shadow_next(step_shadow_t *sh, char **out_inst) {
+	for (;;) {
+		while (sh->node) {
+			char *inst = PTR(sh->node, 8);
+			if (!inst) {
+				sh->node = NULL;
+				break;
+			}
+			sh->node = PTR(sh->node, 0);
+			if ((U32(inst, 0x7c) & 0x100003u) == 0 && created_before(inst, sh->before)) {
+				*out_inst = inst;
+				return 1;
+			}
+		}
+		while (sh->idx < sh->n) {
+			int32_t id = sh->ids[sh->idx++];
+			char *obj = (char *)object_by_index(id);
+			if (!obj)
+				continue;
+			char *node = PTR(obj, 0x38);
+			if (node) {
+				sh->node = node;
+				break;
+			}
+		}
+		if (!sh->node)
+			return 0;
+	}
+}
+
+static void fast_handle_step_body(int step_num) {
+	if (step_off || !bypass_ok || *profile_flag || (unsigned)step_num > 2) {
+		rf_step_orig++;
+		orig_handle_step(step_num);
+		return;
+	}
+	cache_check_room();
+	int n = obj_numb_event[(3 << 8) + step_num];
+	if (n < 1) {
+		int64_t before = *create_counter;
+		*create_counter = before + 1;
+		if (rf_verify)
+			rf_v_step_passes++;
+		return;
+	}
+	rf_step_list *sl = get_step_list(step_num, n);
+	if (!sl) {
+		rf_step_orig++;
+		orig_handle_step(step_num);
+		return;
+	}
+	int64_t before = *create_counter;
+	*create_counter = before + 1;
+
+	step_shadow_t sh;
+	if (rf_verify) {
+		rf_v_step_passes++;
+		step_shadow_init(&sh, step_num, n, before);
+	}
+	const rf_obj_ev *objs = sl->objs;
+	for (int i = 0; i < n; i++) {
+		if (i + 4 < n && objs[i + 4].obj)
+			__builtin_prefetch(objs[i + 4].obj + 0x38, 0, 0);
+		char *obj = objs[i].obj;
+		if (!obj)
+			continue;
+		char *node = PTR(obj, 0x38);
+		if (!node)
+			continue;
+		while (node) {
+			char *inst = PTR(node, 8);
+			if (!inst)
+				break;
+			node = PTR(node, 0);
+			if ((U32(inst, 0x7c) & 0x100003u) == 0 && created_before(inst, before)) {
+				if (rf_verify) {
+					rf_v_step++;
+					char *ref_inst = NULL;
+					int ok = step_shadow_next(&sh, &ref_inst) && ref_inst == inst &&
+						objs[i].event == event_fresh(I32(inst, 0x84), 3, step_num);
+					if (!ok) {
+						rf_v_step_bad++;
+						if (!rf_v_first_bad_line)
+							rf_v_first_bad_line = __LINE__;
+					}
+				}
+				rf_step_fast++;
+				if (I32(inst, 0x84) == objs[i].obj_id && PTR(inst, 0x68) == obj)
+					dispatch_known(inst, 3, step_num, &objs[i]);
+				else
+					orig_perform(inst, inst, 3, step_num);
+			}
+		}
+	}
+	if (rf_verify) {
+		char *ref_inst = NULL;
+		if (step_shadow_next(&sh, &ref_inst)) {
+			rf_v_step_bad++;
+			if (!rf_v_first_bad_line)
+				rf_v_first_bad_line = __LINE__;
+		}
+	}
+}
+
+static void ABI fast_handle_step(int step_num) {
+	if (!rf_prof) {
+		fast_handle_step_body(step_num);
+		return;
+	}
+	uint32_t t0 = sceKernelGetProcessTimeLow();
+	fast_handle_step_body(step_num);
+	rf_step_us += sceKernelGetProcessTimeLow() - t0;
+	rf_step_calls++;
+}
+
 // --- install ---
 
 // got: the helper's PLT GOT slot, looked up once (got_done). so_got_slot walks the PLT relocations with strcmp and bumps
@@ -558,6 +1493,21 @@ void runner_fast_install(void) {
 	sprite_exists_fn = (sprite_fn)SYM("_Z13Sprite_Existsi");
 	uintptr_t animate = SYM("_Z16Instance_AnimateP9CInstance");
 	uintptr_t move = SYM("_Z22HandleInstanceMovementb");
+	uintptr_t exec_draw = SYM("_Z16ExecuteDrawEventP9tagYYRECTiii");
+	uintptr_t draw_inst = SYM("_Z24DrawLayerInstanceElementP9tagYYRECTP6CLayerP21CLayerInstanceElement");
+	dirty_room_extents = (void_fn)SYM("_Z16DirtyRoomExtentsv");
+	gr_3d_set_depth = (float_fn)SYM("_Z15GR_3D_Set_Depthf");
+	get_layer_from_id = (get_layer_fn)SYM("_ZN13CLayerManager14GetLayerFromIDEP5CRoomi");
+	sprite_draw_fn = (spr_draw_fn)SYM("_ZN7CSprite4DrawEP9CInstance");
+	sprite_draw_simple_fn = (spr_draw_fn)SYM("_ZN7CSprite10DrawSimpleEP9CInstance");
+	g_room_extents = (char *)SYM("g_roomExtents");
+	script_instance = (void **)SYM("_ZN13CLayerManager17m_pScriptInstanceE");
+	force_depth = (uint8_t *)SYM("_ZN13CLayerManager12m_ForceDepthE");
+	forced_depth = (float *)SYM("_ZN13CLayerManager13m_ForcedDepthE");
+	gr_depth = (float *)SYM("GR_Depth");
+	ms_draw_instance = (void **)SYM("_ZN15CSkeletonSprite15ms_drawInstanceE");
+	obj_numb_event = (int32_t *)SYM("obj_numb_event");
+	obj_has_event = (char *)SYM("obj_has_event");
 	if (!handle_step || !object_hash || !run_room || !new_room || !cur_object || !cur_type || !cur_number ||
 			!argument_relative || !code_error || !profile_flag || !game_timer || !sprite_items || !n_sprites ||
 			!create_counter || !orig_perform || !get_event || !orig_has || !event_execute || !adapt_speed ||
@@ -568,14 +1518,18 @@ void runner_fast_install(void) {
 	}
 	depth = (int *)(bias + A_DEPTH);
 	rf_verify = exp_flag("runnerfastverify");
+	rf_draw_fault = exp_flag("rfdrawfault");
 	rf_prof = exp_flag("rfprof");
 	int ab = exp_flag("rfab");
 	rf_ab_dispatch = ab || exp_flag("rfabdispatch");
 	rf_ab_move = ab || exp_flag("rfabmove");
 	rf_ab_anim = ab || exp_flag("rfabanim");
+	rf_ab_draw = ab || exp_flag("rfabdraw");
+	rf_ab_step = ab || exp_flag("rfabstep");
+	bypass_ok = bypassed_intact(bias);
 
 	if (!exp_flag("rfdispatch0")) {
-		if (!bypassed_intact(bias)) {
+		if (!bypass_ok) {
 			debugPrintf("runner fast paths: dispatch NOT installed (Perform_Event chain not the 1.1.10 code or hooked)\n");
 		} else {
 			static const struct { uint32_t site, plt; int has; } sites[] = {
@@ -612,48 +1566,98 @@ void runner_fast_install(void) {
 		runner_fast_anim_on = anim_on;
 		debugPrintf("runner fast paths: animation %s\n", anim_on ? "installed" : "NOT installed");
 	}
+	if (!exp_flag("rfdraw0")) {
+		int draw_syms = bypass_ok && exec_draw == bias + A_EXEC_DRAW && draw_inst == bias + A_DRAW_INST &&
+			dirty_room_extents && gr_3d_set_depth && get_layer_from_id && sprite_draw_fn && sprite_draw_simple_fn &&
+			g_room_extents && script_instance && force_depth && forced_depth && gr_depth && ms_draw_instance &&
+			obj_numb_event && obj_has_event;
+		if (!draw_syms) {
+			debugPrintf("runner fast paths: draw NOT installed (symbols or bypassed helper)\n");
+		} else {
+			draw_on = (orig_exec_draw = (exec_draw_fn)entry_hook(exec_draw, fast_exec_draw)) != NULL;
+			draw_inst_on = (orig_draw_inst = (draw_inst_fn)entry_hook(draw_inst, fast_draw_inst)) != NULL;
+			debugPrintf("runner fast paths: draw %s (exec_draw %s, draw_inst %s)\n",
+				(draw_on || draw_inst_on) ? "installed" : "NOT installed",
+				draw_on ? "ok" : "no", draw_inst_on ? "ok" : "no");
+		}
+	}
+	if (!exp_flag("rfstep0")) {
+		if (!bypass_ok || !obj_numb_event || !obj_has_event) {
+			debugPrintf("runner fast paths: step NOT installed (symbols or bypassed helper)\n");
+		} else {
+			step_on = (orig_handle_step = (handle_step_fn)entry_hook(handle_step, fast_handle_step)) != NULL;
+			debugPrintf("runner fast paths: step %s\n", step_on ? "installed" : "NOT installed");
+		}
+	}
 	if (rf_verify)
-		debugPrintf("runner fast paths: verify on (exp_runnerfastverify)\n");
+		debugPrintf("runner fast paths: verify on (exp_runnerfastverify%s)\n",
+			rf_draw_fault ? ", exp_rfdrawfault" : "");
 }
 
 void runner_fast_report(int frames) {
-	if ((!disp_on && !move_on && !anim_on) || frames <= 0)
+	if ((!disp_on && !move_on && !anim_on && !draw_on && !draw_inst_on && !step_on) || frames <= 0)
 		return;
-	// A hook added on a bypassed helper since install (profilers): dispatch stays off from then on
+	// A hook added on a bypassed helper since install (profilers): bypassed fast paths stay off from then on
 	static unsigned generation;
-	if (disp_on && generation != so_hook_generation) {
+	if (bypass_ok && generation != so_hook_generation) {
 		generation = so_hook_generation;
 		if (!bypassed_intact((uintptr_t)orig_perform - 0xf363f8)) {
+			bypass_ok = 0;
 			disp_on = 0;
 			disp_off = 1;
-			rf_ab_dispatch = 0;
+			draw_off = 1;
+			step_off = 1;
+			rf_ab_dispatch = rf_ab_draw = rf_ab_step = 0;
 			debugPrintf("[RUNNERFAST] dispatch off: a bypassed helper was hooked\n");
 		}
 	}
 	float f = (float)frames;
 	debugPrintf("[RUNNERFAST] dispatch: fast %.1f, runner %.1f, no event %.1f, fallback %.1f; has-event hit %.1f miss "
 		"%.1f | move: skipped %.1f, setpos %.1f, full %.1f, original %.1f | anim: native %.1f, fallback %.1f (per frame) | "
-		"A/B dispatch %s move %s anim %s\n",
+		"A/B dispatch %s move %s anim %s draw %s step %s\n",
 		rf_disp_fast / f, rf_disp_slow / f, rf_disp_none / f, rf_disp_fallback / f, rf_has_hit / f, rf_has_miss / f,
 		rf_move_skip / f, rf_move_setpos / f, rf_move_full / f, rf_move_orig / f, rf_anim_native / f,
 		rf_anim_fallback / f,
 		!disp_on ? "-" : disp_off ? "off" : "on", !move_on ? "-" : move_off ? "off" : "on",
-		!anim_on ? "-" : anim_off ? "off" : "on");
-	if (rf_verify)
+		!anim_on ? "-" : anim_off ? "off" : "on",
+		!(draw_on || draw_inst_on) ? "-" : draw_off ? "off" : "on",
+		!step_on ? "-" : step_off ? "off" : "on");
+	if (draw_on || draw_inst_on || step_on)
+		debugPrintf("[RUNNERFAST] draw: skip_empty %.1f skip_none %.1f layers_skip %.1f walk %.1f direct %.1f "
+			"walk_ev %.1f fb %.1f orig %.1f | draw_inst: ev %.1f spr %.1f orig %.1f | step: fast %.1f orig %.1f (per frame)\n",
+			rf_draw_skip_empty / f, rf_draw_skip_none / f, rf_draw_layers_skip / f, rf_draw_layers_walk / f,
+			rf_draw_ev_direct / f, rf_draw_ev_walk / f, rf_draw_fallback / f, rf_draw_orig / f,
+			rf_drawinst_ev / f, rf_drawinst_spr / f, rf_drawinst_orig / f,
+			rf_step_fast / f, rf_step_orig / f);
+	if (rf_verify) {
 		debugPrintf("[RUNNERFAST] verify: events %u (%u mismatches), has-event %u (%u), movement %u (%u), animation %u "
 			"(%u; %u not compared: end event) (session)\n",
 			rf_v_event, rf_v_event_bad, rf_v_has, rf_v_has_bad, rf_v_move, rf_v_move_bad, rf_v_anim, rf_v_anim_bad,
 			rf_v_anim_skipped);
+		debugPrintf("[RUNNERFAST] verify2: exec_draw %u passes %u events (%u mismatches), draw_inst %u (%u), "
+			"handle_step %u passes %u events (%u) (session)\n",
+			rf_v_draw_passes, rf_v_draw, rf_v_draw_bad, rf_v_drawinst, rf_v_drawinst_bad,
+			rf_v_step_passes, rf_v_step, rf_v_step_bad);
+	}
 	if (rf_v_first_bad_line)
 		debugPrintf("[RUNNERFAST] first mismatch: runner_fast.c:%u\n", rf_v_first_bad_line);
 	rf_disp_fast = rf_disp_slow = rf_disp_none = rf_disp_fallback = rf_has_hit = rf_has_miss = 0;
 	rf_move_skip = rf_move_setpos = rf_move_full = rf_move_orig = 0;
 	rf_anim_native = rf_anim_fallback = 0;
+	rf_draw_skip_empty = rf_draw_skip_none = rf_draw_layers_skip = rf_draw_layers_walk = 0;
+	rf_draw_ev_direct = rf_draw_ev_walk = rf_draw_fallback = rf_draw_orig = 0;
+	rf_drawinst_ev = rf_drawinst_spr = rf_drawinst_orig = 0;
+	rf_step_fast = rf_step_orig = 0;
 	if (rf_prof) {
-		debugPrintf("[RUNNERFAST] time: movement %.3f ms/frame, animation %.3f ms/frame (%.1f instances, %.3f us each)\n",
+		debugPrintf("[RUNNERFAST] time: movement %.3f ms/frame, animation %.3f ms/frame (%.1f instances, %.3f us each) | "
+			"exec_draw %.3f (%.1f) draw_inst %.3f (%.1f) handle_step %.3f (%.1f)\n",
 			rf_move_us / 1000.0f / f, rf_anim_us / 1000.0f / f, rf_anim_calls / f,
-			rf_anim_calls ? (float)rf_anim_us / rf_anim_calls : 0.0f);
+			rf_anim_calls ? (float)rf_anim_us / rf_anim_calls : 0.0f,
+			rf_draw_us / 1000.0f / f, rf_draw_calls / f,
+			rf_drawinst_us / 1000.0f / f, rf_drawinst_calls / f,
+			rf_step_us / 1000.0f / f, rf_step_calls / f);
 		rf_move_us = rf_anim_us = rf_move_frames = rf_anim_calls = 0;
+		rf_draw_us = rf_draw_calls = rf_drawinst_us = rf_drawinst_calls = rf_step_us = rf_step_calls = 0;
 	}
 	if (rf_ab_dispatch)
 		disp_off = !disp_off;
@@ -661,4 +1665,8 @@ void runner_fast_report(int frames) {
 		move_off = !move_off;
 	if (rf_ab_anim)
 		anim_off = !anim_off;
+	if (rf_ab_draw)
+		draw_off = !draw_off;
+	if (rf_ab_step)
+		step_off = !step_off;
 }

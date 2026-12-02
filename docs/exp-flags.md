@@ -5,7 +5,7 @@ hand. `tests/test_exp_flags.py` fails when it is out of date. What each switch d
 [DEVELOPING.md](DEVELOPING.md#feature-map) (every switch must be named there) and the owning file's header
 comment. Kinds are guessed from the name.
 
-293 switches.
+298 switches.
 
 | Switch | Owner | Also read in | Kind |
 |---|---|---|---|
@@ -225,11 +225,16 @@ comment. Kinds are guessed from the name.
 | `exp_rfab` | `runner_fast.c` |  | A/B |
 | `exp_rfabanim` | `runner_fast.c` |  | other |
 | `exp_rfabdispatch` | `runner_fast.c` |  | other |
+| `exp_rfabdraw` | `runner_fast.c` |  | other |
 | `exp_rfabmove` | `runner_fast.c` |  | other |
+| `exp_rfabstep` | `runner_fast.c` |  | other |
 | `exp_rfanim0` | `runner_fast.c` |  | off-switch |
 | `exp_rfdispatch0` | `runner_fast.c` |  | off-switch |
+| `exp_rfdraw0` | `runner_fast.c` |  | off-switch |
+| `exp_rfdrawfault` | `runner_fast.c` |  | negative control |
 | `exp_rfmove0` | `runner_fast.c` |  | off-switch |
 | `exp_rfprof` | `runner_fast.c` |  | profiling |
+| `exp_rfstep0` | `runner_fast.c` |  | off-switch |
 | `exp_roomlighting1` | `room_lighting.c` |  | other |
 | `exp_ropefast0` | `katana.c` |  | off-switch |
 | `exp_runnerfast0` | `runner_fast.c` |  | off-switch |

@@ -117,7 +117,7 @@ Files are in `loader/loader/`. "Exact" means bit-identical game state and draws,
 | Cloth at 30 Hz, paused far from view | `katana.c` | none | `exp_clothall` (no pausing; 30 Hz stays) | | Visible, not in changes.md |
 | Rope solver native | `rope_fast.c` | none | `exp_ropefast0` | | Exact native |
 | Bounding-box fast path | `collision_native.c` | none | `exp_nativebbox0` | | Exact native |
-| Runner per-instance work: event dispatch through cached events, movement of instances that don't move skipped, `Instance_Animate` native | `runner_fast.c` | none | `exp_runnerfast0`; `exp_rfdispatch0`, `exp_rfmove0`, `exp_rfanim0` | `exp_runnerfastverify`, `exp_rfab` (`exp_rfabdispatch`, `exp_rfabmove`, `exp_rfabanim`), `exp_rfprof` | Exact |
+| Runner per-instance work: event dispatch through cached events, movement of instances that don't move skipped, `Instance_Animate` native, `ExecuteDrawEvent` pass/layer-skipping + `DrawLayerInstanceElement` direct table, `HandleStep` cached object list | `runner_fast.c` | none | `exp_runnerfast0`; `exp_rfdispatch0`, `exp_rfmove0`, `exp_rfanim0`, `exp_rfdraw0`, `exp_rfstep0` | `exp_runnerfastverify`, `exp_rfdrawfault` (negative control), `exp_rfab` (`exp_rfabdispatch`, `exp_rfabmove`, `exp_rfabanim`, `exp_rfabdraw`, `exp_rfabstep`), `exp_rfprof` | Exact |
 | Tile and door glow fades at rest | `glow_rest.c` | none | `exp_glowrest0` | `exp_glowverify` | Exact skip |
 | Collision tree updates of instances back where they were skipped | `collision_round_trip.c` | `collisionRoundTrip` | `collisionRoundTrip=0` | `exp_crtverify` (shadow trees), `exp_crtverifyfault` (negative control), `exp_crtab`, `exp_crtprof`, `exp_crtres` + `exp_crtstat` (per-object research) | Near-exact: same rectangles, tree order differs |
 | Pause screen and options menu CRT rows (`draw_crt_surface`, `draw_crt_image`) | `crt_native.c` | none | `exp_crtnative0` | `exp_crtfxverify`, `exp_crtfxab` (until Nov 2026 `exp_crtverify` / `exp_crtab`, which also switched `collision_round_trip.c`'s) | Exact native |
@@ -329,11 +329,12 @@ Rules:
      `Compute_BoundingBox(true)`, `CollisionMarkDirty` and `GetCollisionTreeForDomain` through their entries, so hooks
      on those still run; it reproduces `SetPosition`, `SkeletonAnimation` and `Compute_BoundingBox(false)` and checks
      their code at install, so an entry hook on `SetPosition` makes it decline.
-   - `runner_fast.c` installs last in `katana_late_install`. It entry-hooks `Instance_Animate` and
-     `HandleInstanceMovement` and patches the `Perform_Event` / `HasEventRecursive` calls in `HandleStep`,
-     `ExecuteDrawEvent`, `DrawLayerInstanceElement` and those two through veneers. Its dispatch inlines
-     `Perform_Event` .. `ExecuteIt` and checks they are unhooked at install and after any new hook; a hook on one of
-     them (e.g. the frame audit's `Perform_Event_Object_ASync` tag) turns dispatch off.
+   - `runner_fast.c` installs last in `katana_late_install`. It entry-hooks `Instance_Animate`,
+     `HandleInstanceMovement`, `ExecuteDrawEvent`, `DrawLayerInstanceElement` and `HandleStep`, and patches the
+     `Perform_Event` / `HasEventRecursive` calls in `HandleStep`, `ExecuteDrawEvent`, `DrawLayerInstanceElement` and
+     those two through veneers. Its dispatch, draw and step fast paths inline `Perform_Event` .. `ExecuteIt` and check
+     they are unhooked at install and after any new hook; a hook on one of them (e.g. the frame audit's
+     `Perform_Event_Object_ASync` tag) turns them off.
    - `virtual_capture.c` installs before `pause_stack.c`: pause_stack swaps `draw_surface_ext` in the function
      registry, and vcapture declines unless the registry still holds `F_DrawSurfaceExt` (it didn't install from #115
      until this order was fixed).
