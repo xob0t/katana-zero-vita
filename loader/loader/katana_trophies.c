@@ -449,6 +449,9 @@ void katana_trophies_init(int cpu_mask) {
 	memset(&result, 0, sizeof(result));
 	int res_ret = sceNpTrophySetupDialogGetResult(&result);
 	int term_ret = sceNpTrophySetupDialogTerm();
+	// SceCommonDialog resets controller sampling mode to digital on close (same workaround as dialog.c).
+	sceCtrlSetSamplingModeExt(SCE_CTRL_MODE_ANALOG_WIDE);
+	sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
 	if (res_ret < 0 || term_ret < 0 || result.result != SCE_COMMON_DIALOG_RESULT_OK) {
 		int code = res_ret < 0 ? res_ret : (result.result < 0 ? result.result : term_ret);
 		teardown_np_resources();
