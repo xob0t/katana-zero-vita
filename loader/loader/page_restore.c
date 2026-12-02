@@ -209,6 +209,8 @@ int page_restore_after_swap(size_t *spill_seen) {
 		npending = 0;
 		return 0;
 	}
+	extern void virtual_capture_finish_after_swap(void);
+	virtual_capture_finish_after_swap();
 	if (virtual_capture_busy() || vgl_scene_open || (graphics_flush(), vgl_scene_open)) {
 		if (++pending_wait >= PR_WAIT_FRAMES) {
 			debugPrintf("[PAGERESTORE] no free moment in %d frames: %d pages load on use\n", PR_WAIT_FRAMES, npending);

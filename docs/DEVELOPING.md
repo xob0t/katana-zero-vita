@@ -78,10 +78,10 @@ Files are in `loader/loader/`. "Exact" means bit-identical game state and draws,
 | Lighting at 30 Hz | `katana_display.c` | none | `exp_lighting60` | | Visible |
 | No lamp glow in club_0 and haunted_cart2 | `room_lighting.c` | `roomLighting` | none | `exp_roomlighting1` (A/B, read at Room Start) | Visible |
 | Flamethrower flames don't light the room: their obj_orangelight (and its obj_lightback) isn't created; their instance and element ids are taken as the creations would; the light list refresh the light's Create asks for (`global.update_lights`, read only by drawing code) isn't | `flame_lights.c` | `flameLights` | none | `exp_flamelightsverify`, `exp_flamelightsfault` (negative control), `exp_flamelightsab` | Visible; game state exact except the collision tree's shape and the id order within one frame |
-| obj_orangelight and obj_lightback Step natives | `light_fast_inline.c` | none | `exp_lightfast0` | `exp_lightparts` (times the event's parts, `[LIGHTPARTS]`; read in `katana.c`) | Exact native |
+| obj_orangelight and obj_lightback Step natives | `light_fast_inline.c` | none | `exp_lightfast0`; `exp_lightfb0` (only the three fallback paths: `color_override`, `fr == 0`, `collision_timer <= 0`) | `exp_lightparts` (times the event's parts, `[LIGHTPARTS]`; read in `katana.c`), `exp_lightfbverify`, `exp_lightfbfault` (negative control), `exp_lightfbab` | Exact native |
 | Swaying lamps steer on one tick in N, the skipped ticks' impulses applied late | `light_fast_inline.c` | `lampSway` | `lampSway=1` | `exp_swayab` (read in `katana.c`) | Visible (paths a few px off) |
 | obj_lightback user event 0 (off-screen and on-screen lights) | `lightback_native.c` | none | `exp_lightbacknative0`; `exp_lbvisible0` (on-screen lights only) | `exp_lbverify`, `exp_lbverifyfault` (negative control), `exp_lbab`, `exp_lbvisab` | Exact native |
-| `update_light_array` loop, distance inline | `light_array_native.c` | `lightArrayFast` (the inline distance) | `exp_lightarray0`; `lightArrayFast=0` | `exp_lightarrayverify`, `exp_lightarrayfastfault`, `exp_lightarrayclosefault` (negative controls), `exp_lightarrayfastab` | Exact native |
+| `update_light_array` loop, distance inline; `update_light_array_sorted` and `update_light_array_ext` natives | `light_array_native.c` | `lightArrayFast` (the inline distance) | `exp_lightarray0`; `exp_lightsorted0` (sorted/ext); `lightArrayFast=0` | `exp_lightarrayverify`, `exp_lightarrayfastfault`, `exp_lightarrayclosefault` (negative controls), `exp_lightarrayfastab`, `exp_lightsortedverify`, `exp_lightsortedfault` (negative control), `exp_lightsortedab` | Exact native |
 | `draw_sprite_recolored` light loop | `recolor_lights.c` | none | `exp_recolorlights0` | `exp_recolorlightsverify`, `exp_recolorlightsab`, `exp_recolorlightsprof` | Exact native |
 | Afterimage trails: far lights skipped, tint native | `trail_lights.c` | `trailLights` (afterimage tint) | `exp_traillights0`; `exp_traillightsnative0` keeps only the skipping | `exp_traillightscheck`, `exp_traillightsverify` | Exact; the tint off is visible |
 | `update_region` native | `region_native.c` | none | `exp_regionnative0` | `exp_regionverify` | Exact native |
@@ -108,7 +108,7 @@ Files are in `loader/loader/`. "Exact" means bit-identical game state and draws,
 | Enemy attack timing of the PC version (GAME menu ENEMY TIMING row) | `enemy_timing.c`, `katana_menu.c` | `enemyTiming` | `enemyTiming=1` or the menu (ANDROID) | | Gameplay (PC rules) |
 | Slash, smoke and death slow-mo rules of the PC version (same switch) | `pc_rules.c` | `enemyTiming` | the same | | Gameplay (PC rules) |
 | Level time limits and slow-mo meter of the PC version (GAME menu TIMER & SLOW-MO row) | `timer_slowmo.c`, `katana_menu.c` | `timerSlowmo` | `timerSlowmo=1` or the menu (ANDROID) | | Gameplay (PC rules) |
-| Enemy surface captures without render-target switches | `virtual_capture.c` | none | `exp_vcapture0` | `exp_vcapexact` (exact geometry instead of the default relaxed mode), `exp_vcapab` | See the file |
+| Enemy surface captures without render-target switches | `virtual_capture.c` | none | `exp_vcapture0`; `exp_vcdefer0` (disables closed-capture blend/flush/clear deferral only) | `exp_vcapexact` (exact geometry instead of the default relaxed mode), `exp_vcapab`, `exp_vcdeferab`, `exp_vcdeferverify`, `exp_vcdeferfault` (negative control) | See the file |
 
 ### Rooms and effects
 
@@ -117,7 +117,9 @@ Files are in `loader/loader/`. "Exact" means bit-identical game state and draws,
 | Cloth at 30 Hz, paused far from view | `katana.c` | none | `exp_clothall` (no pausing; 30 Hz stays) | | Visible, not in changes.md |
 | Rope solver native | `rope_fast.c` | none | `exp_ropefast0` | | Exact native |
 | Bounding-box fast path | `collision_native.c` | none | `exp_nativebbox0` | | Exact native |
-| Runner per-instance work: event dispatch through cached events, movement of instances that don't move skipped, `Instance_Animate` native | `runner_fast.c` | none | `exp_runnerfast0`; `exp_rfdispatch0`, `exp_rfmove0`, `exp_rfanim0` | `exp_runnerfastverify`, `exp_rfab` (`exp_rfabdispatch`, `exp_rfabmove`, `exp_rfabanim`), `exp_rfprof` | Exact |
+| Runner per-instance work: event dispatch through cached events, movement of instances that don't move skipped, `Instance_Animate` native, `ExecuteDrawEvent` pass/layer-skipping + `DrawLayerInstanceElement` direct table, `HandleStep` cached object list | `runner_fast.c` | none | `exp_runnerfast0`; `exp_rfdispatch0`, `exp_rfmove0`, `exp_rfanim0`, `exp_rfdraw0`, `exp_rfstep0` | `exp_runnerfastverify`, `exp_rfdrawfault` (negative control), `exp_rfab` (`exp_rfabdispatch`, `exp_rfabmove`, `exp_rfabanim`, `exp_rfabdraw`, `exp_rfabstep`), `exp_rfprof` | Exact |
+| Idle GC gate: skips idle `DoGenerationalGC(-1)` frames with no new GC allocations (tracked via `YYSlot::allocSlot`), running on ≥64 allocs, room change, or 60-frame cadence | `gc_idle.c` | none | `exp_gcidle0` | `exp_gcidleab` | Exact skip |
+| `instance_exists` (`F_InstanceExists`) native: cached `CObjectGM*` + `ms_ID2Instance` lookup without `WithObjIterator` | `exists_native.c` | none | `exp_existsnative0` | `exp_existsverify`, `exp_existsfault` (negative control), `exp_existsab` | Exact native |
 | Tile and door glow fades at rest | `glow_rest.c` | none | `exp_glowrest0` | `exp_glowverify` | Exact skip |
 | Collision tree updates of instances back where they were skipped | `collision_round_trip.c` | `collisionRoundTrip` | `collisionRoundTrip=0` | `exp_crtverify` (shadow trees), `exp_crtverifyfault` (negative control), `exp_crtab`, `exp_crtprof`, `exp_crtres` + `exp_crtstat` (per-object research) | Near-exact: same rectangles, tree order differs |
 | Pause screen and options menu CRT rows (`draw_crt_surface`, `draw_crt_image`) | `crt_native.c` | none | `exp_crtnative0` | `exp_crtfxverify`, `exp_crtfxab` (until Nov 2026 `exp_crtverify` / `exp_crtab`, which also switched `collision_round_trip.c`'s) | Exact native |
@@ -129,17 +131,21 @@ Files are in `loader/loader/`. "Exact" means bit-identical game state and draws,
 | Dossier burn natives, fewer decorative circles | `dossier_native.c` | `dossierCircles` | `exp_dossiernative0`; `exp_dossierexact0` (keeps part) | `exp_dossiercleanup`, `exp_dossierverify` | Exact; circles visible |
 | Wavy dialogue backgrounds | `wavy_native.c` | `waveStrips` | `exp_wavynative0` | `exp_wavyverify`, `exp_waveab`, `exp_waveprof` | Exact native; strips visible |
 | Ceiling laser beams | `laser_native.c` | none | `exp_lasernative0`; `exp_laserfast0` (temporary array as before) | `exp_laserab`, `exp_laserprof` | Exact native |
-| obj_ceiling_laser Step for lasers that don't move: the runner's calls without the event's lookups; a hit puts back what it wrote and runs the original | `hazard_native.c` | none | `exp_hzlaser0` | `exp_hzlaserverify`, `exp_hzlaserfault` (negative control), `exp_hzlaserab`, `exp_hzlaserprof` | Exact native |
+| obj_ceiling_laser Step for lasers that don't move: the runner's calls without the event's lookups; empty-selector short-circuit; a hit puts back what it wrote and runs the original | `hazard_native.c` | none | `exp_hzlaser0` | `exp_hzlaserverify`, `exp_hzlaserfault` (negative control), `exp_hzlaserab`, `exp_hzlaserprof` | Exact native |
+| obj_ceiling_tile Step: direct field reads, empty-selector short-circuit for slash/explosion, exact support-witness skip for unchanged obj_block supports | `hazard_native.c` | none | `exp_hztile0` | `exp_hztileverify`, `exp_hztilefault` (negative control), `exp_hztileab`, `exp_hztileprof` | Exact native |
+| obj_ceiling_laser Draw: native beam/glow/housing draw without YYC variable lookups | `hazard_native.c` | none | `exp_hzlaserdraw0` | `exp_hzlaserdrawverify`, `exp_hzlaserdrawfault` (negative control), `exp_hzlaserdrawab`, `exp_hzlaserdrawprof` | Exact native |
 | Laser deaths in fewer slices | `katana.c` (`dissolve_install`) | `dissolveChunkScale` | none | | Visible |
 | No HUD sparks in slow motion: not created; their random numbers, ids and the HUD's two checks on them are reproduced | `hud_sparks.c` | `hudSparks` | none | `exp_hudsparksverify`, `exp_hudsparksfault` (negative control), `exp_hudsparksab` | Visible; game state exact |
 | Psychiatrist fight: empty attack-surface passes skipped, freed surfaces reused on restart, effects pass and petals cut | `psych_fix.c` | `psychEffects`, `psychPetals` | `exp_psychlazy0`, `exp_psychpool0` | `exp_psychlazyverify`, `exp_psychlazyfault` (negative control), `exp_psychab`, `exp_psychcutab` (the visible cuts off per report window), `exp_psychres` (research) | Exact; `psychEffects`/`psychPetals` visible |
 | Psychiatrist fight: obj_psychboss_ground Draw native | `psych_ground.c` | none | `exp_psychground0` (read in `psych_fix.c`) | `exp_psychgroundverify`, `exp_psychgroundfault` (negative control, holds 1 or 2) | Exact native |
 | Psychiatrist fight: obj_rosepetal Draw native, one petal in N drawn | `psych_petal.c` | `psychPetals` | `exp_psychpetal0` (read in `psych_fix.c`) | `exp_psychpetalverify`, `exp_psychpetalfault` (negative control) | Exact native; petals visible |
+| Pure Draw natives: `obj_spaceoscillator` Draw, `obj_lighttunnel` Draw, five non-surface enemy user event 15s (`obj_enemy_meele`/`grunt`/`machinegun`/`sci`/`shieldcop`), and `draw_enemy_icons` | `draw_extras_native.c` | none | `exp_drawextras0` | `exp_drawextrasverify`, `exp_drawextrasfault` (negative control), `exp_drawextrasab` | Exact native |
 | Minecart master and rails | `minecart_native.c` | none | `exp_minecartnative0` | | Exact native |
 | Flashlight mask culling | `flash_mask.c` | none | `exp_flashmask0` | | Exact native |
 | Mansion flashlights: obj_flashlightmaster user event 2 | `flashlight_native.c` | none | `exp_flashlightnative0` | `exp_flashlightverify`, `exp_flashlightfault` (negative control), `exp_flashlightflags` (prints flag differences), `exp_flashlightab`, `exp_flashlightprof` | Exact native |
 | `move_contact_solid` (Dragon dash aim) | `move_contact_native.c` | none | `exp_movecontact0` | `exp_mcverify`, `exp_mcdiff`, `exp_mcdiffbreak`, `exp_mcab`, `exp_mcprof` | Exact native |
-| `place_meeting` / `instance_place` (`Command_InstancePlace`): probe box without moving the caller, candidate test native | `place_native.c` | none | `exp_placenative0`; `exp_placecmd0` keeps only the candidate test | `exp_placeverify`, `exp_placeverifyfault` (negative control), `exp_placeab`, `exp_placeprof` | Exact native |
+| `place_meeting` / `instance_place` (`Command_InstancePlace`): probe box without moving the caller, cached selector / empty-selector short-circuit, round-trip self-dirty fast drain (when `collisionRoundTrip=1`), `obj_block` uniform grid (invalidated by `collision_round_trip.c` + `CollisionRemove`), iterative R-tree walk and candidate test native | `place_native.c` | none | `exp_placenative0`; `exp_placecmd0` keeps only the candidate test; `exp_placeblock0` disables the block grid and round-trip fast drain | `exp_placeverify`, `exp_placeverifyfault` (negative control), `exp_placeab`, `exp_placeblockab`, `exp_placeprof` | Exact native |
+| `block_meeting`, `ground_meeting`, `on_a_slope`, `jumpdown_meeting` natives | `meeting_native.c` | none | `exp_meetingnative0` | `exp_meetingverify`, `exp_meetingfault` (negative control), `exp_meetingab`, `exp_meetingprof` | Exact native |
 | No replays or death rewind | `katana.c` | `replays` | none | `exp_bunkerreplay`, `exp_bunkertrace`, `exp_trackerreplay` (the replay-tracker levels chinatown_1 and mansion_4 keep the game's replay at an unarmed tracker) | Visible |
 
 ### Bike chase
@@ -156,11 +162,13 @@ Files are in `loader/loader/`. "Exact" means bit-identical game state and draws,
 
 | Feature | Files | yyl.cfg | Off-switch | Other switches | Kind |
 |---|---|---|---|---|---|
-| obj_letter natives, cheap glow on highlighted words | `letter_native.c`, `letter_glyph.c` | `letterGlow` | `exp_letternative0`; `exp_lettercache0` (cached variable lookups, read in `katana.c`) | `exp_letterglowab` (off / game / cheap per report window), `exp_letterglowprof`, `exp_letterglowverify`, `exp_letterglowverifyfault`, `exp_letterglowcompare`, `exp_lettertime` (read in `katana.c` and `letter_glyph.c`), `exp_lettercacheverify`, `exp_lettercacheverifyfault`, `exp_letterab` (cache and glyphs off per report window), `exp_letterglyphverify`, `exp_letterglyphverifyfault` | Exact native; glow positions within float rounding |
+| obj_letter natives, cheap glow on highlighted words | `letter_native.c`, `letter_glyph.c` | `letterGlow` | `exp_letternative0`; `exp_lettercache0` (cached variable lookups, read in `katana.c`); `exp_letterquad0` (direct sprite-font quad emission off, falls back to `Draw_String_Transformed`) | `exp_letterglowab` (off / game / cheap per report window), `exp_letterglowprof`, `exp_letterglowverify`, `exp_letterglowverifyfault`, `exp_letterglowcompare`, `exp_lettertime` (read in `katana.c` and `letter_glyph.c`), `exp_lettercacheverify`, `exp_lettercacheverifyfault`, `exp_letterab` (cache and glyphs off per report window), `exp_letterquadab` (direct-quad path off per report window), `exp_letterglyphverify`, `exp_letterglyphverifyfault` | Exact native; glow positions within float rounding |
 | A new wavy or rainbow letter on a frozen tick (hit-stop, fr = 0) skips its `while (oscillate_delay > 0) oscillate_delay -= fr` setup until time moves, instead of hanging the game (game bug) | `letter_freeze.c` | none | `exp_letterfreeze0` | `exp_letterfreezerepro` (stops time before each new wavy letter's first Step) | Fix |
 | `inside_screen`, `inside_screen_point` | `visibility_native.c` | none | `exp_visibilitynative0` | `exp_visverify`, `exp_visab` | Exact native |
 | `controller_check_pressed_ext` | `input_native.c` | none | `exp_inputnative0` | | Exact native |
+| `controller_check_pressed` | `pressed_native.c` | none | `exp_pressednative0` | `exp_pressedverify`, `exp_pressedfault` (negative control), `exp_pressedab` | Exact native |
 | `controller_check` | `held_native.c` | none | `exp_heldnative0` | `exp_heldverify`, `exp_heldab` | Exact native |
+| `draw_control` (with inlined `get_face_button_sprite`) | `draw_control_native.c` | none | `exp_drawctrl0` | `exp_drawctrlverify`, `exp_drawctrlfault` (negative control), `exp_drawctrlab` | Exact native |
 | On-screen touch controls hidden, yes/no prompt preselection | `katana.c`, `katana_menu.c` | none | `exp_touchui`; `exp_btnnodraw0` (buttons drawn with colour writes off instead) | | Port UI |
 | Touch controls off: their per-frame events stop, the rest values kept | `touch_controls.c`, `main.c` | `touchControls` | `touchControls=1` | `exp_touchverify`, `exp_touchab` | Visible (no controls); exact for what other code reads |
 | Options menu without CONTROLS, the touch controls' page | `katana_menu.c` | `touchControls` (only with 0) | `exp_touchmenu0` | | Port UI |
@@ -322,6 +330,10 @@ Rules:
    - `DrawLayerTilemapElement`: `pause_bg.c` takes the entry hook and hands its original to `tilemap_native_wrap`, so
      the call order is the paused-tile skip, then `tilemap_native.c`, then the runner. `tilemap_native_install` (after
      `pause_bg_install`) takes the entry itself only when pause_bg didn't (`exp_pausetiles0`).
+   - `controller_check_pressed`: `combat30.c` takes the entry hook in `patch_performance()`. In `katana_late_install()`,
+     `pressed_native.c` chains behind it through `combat30_wrap_controller_check_pressed`, so the call order is
+     `combat30.c` (second-pass bullettime suppression), then `pressed_native.c`, then the runner. `pressed_native.c`
+     takes its own entry hook only when `combat30.c` didn't (`exp_c30slowmo0`).
    - `place_native.c` entry-hooks `Command_InstancePlace` and veneers its `RTree::Search` call. `exp_crtverify`
      (`collision_round_trip.c`'s shadow-tree verify, installed earlier) entry-hooks the same function to see every
      first-hit query, so with it the native command doesn't install (only the candidate test): run the shadow-tree
@@ -329,11 +341,12 @@ Rules:
      `Compute_BoundingBox(true)`, `CollisionMarkDirty` and `GetCollisionTreeForDomain` through their entries, so hooks
      on those still run; it reproduces `SetPosition`, `SkeletonAnimation` and `Compute_BoundingBox(false)` and checks
      their code at install, so an entry hook on `SetPosition` makes it decline.
-   - `runner_fast.c` installs last in `katana_late_install`. It entry-hooks `Instance_Animate` and
-     `HandleInstanceMovement` and patches the `Perform_Event` / `HasEventRecursive` calls in `HandleStep`,
-     `ExecuteDrawEvent`, `DrawLayerInstanceElement` and those two through veneers. Its dispatch inlines
-     `Perform_Event` .. `ExecuteIt` and checks they are unhooked at install and after any new hook; a hook on one of
-     them (e.g. the frame audit's `Perform_Event_Object_ASync` tag) turns dispatch off.
+   - `runner_fast.c` installs last in `katana_late_install`. It entry-hooks `Instance_Animate`,
+     `HandleInstanceMovement`, `ExecuteDrawEvent`, `DrawLayerInstanceElement` and `HandleStep`, and patches the
+     `Perform_Event` / `HasEventRecursive` calls in `HandleStep`, `ExecuteDrawEvent`, `DrawLayerInstanceElement` and
+     those two through veneers. Its dispatch, draw and step fast paths inline `Perform_Event` .. `ExecuteIt` and check
+     they are unhooked at install and after any new hook; a hook on one of them (e.g. the frame audit's
+     `Perform_Event_Object_ASync` tag) turns them off.
    - `virtual_capture.c` installs before `pause_stack.c`: pause_stack swaps `draw_surface_ext` in the function
      registry, and vcapture declines unless the registry still holds `F_DrawSurfaceExt` (it didn't install from #115
      until this order was fixed).

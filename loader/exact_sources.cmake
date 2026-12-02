@@ -8,7 +8,10 @@ set(EXACT_SOURCES
   loader/cone_shadow.c
   loader/crt_native.c
   loader/dossier_native.c
+  loader/draw_control_native.c
+  loader/draw_extras_native.c
   loader/ember_draw.c
+  loader/exists_native.c
   loader/explosion_lite.c
   loader/far_rocket.c
   loader/flash_mask.c
@@ -22,11 +25,13 @@ set(EXACT_SOURCES
   loader/letter_native.c
   loader/light_array_native.c
   loader/lightback_native.c
+  loader/meeting_native.c
   loader/minecart_native.c
   loader/move_contact_native.c
   loader/particle_lights.c
   loader/particle_native.c
   loader/place_native.c
+  loader/pressed_native.c
   loader/recolor_lights.c
   loader/region_native.c
   loader/rope_fast.c

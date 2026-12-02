@@ -533,6 +533,10 @@ void katana_prof_report(int frames) {
 			light_array_max_us = 0;
 			extern void light_array_fast_report(int frames);
 			light_array_fast_report(frames);
+			extern void light_array_sorted_report(int frames);
+			light_array_sorted_report(frames);
+			extern void draw_control_report(int frames);
+			draw_control_report(frames);
 		}
 		extern unsigned shadow_native_fast, shadow_native_slow, shadow_native_rows;
 		if (shadow_native_fast || shadow_native_slow)
@@ -969,6 +973,8 @@ void katana_prof_report(int frames) {
 	lightback_native_report(frames);
 	extern void held_native_report(int frames);
 	held_native_report(frames);
+	extern void pressed_native_report(int frames);
+	pressed_native_report(frames);
 	extern void letter_glyph_report(int frames);
 	letter_glyph_report(frames);
 	extern void smokedraw_native_report(int frames);
@@ -983,15 +989,23 @@ void katana_prof_report(int frames) {
 	hud_sparks_report(frames);
 	extern void lag_latch_report(int frames);
 	lag_latch_report(frames);
+	extern void draw_extras_report(int frames);
+	draw_extras_report(frames);
 	flame_lights_report(frames);
 	extern void flashlight_native_report(int frames);
 	flashlight_native_report(frames);
 	extern void runner_fast_report(int frames);
 	runner_fast_report(frames);
+	extern void gc_idle_report(int frames);
+	gc_idle_report(frames);
+	extern void exists_native_report(int frames);
+	exists_native_report(frames);
 	extern void hazard_native_report(int frames);
 	hazard_native_report(frames);
 	extern void place_native_report(int frames);
 	place_native_report(frames);
+	extern void meeting_native_report(int frames);
+	meeting_native_report(frames);
 	extern void option_defaults_report(int frames);
 	option_defaults_report(frames);
 	static int builtins_hooked = 0;

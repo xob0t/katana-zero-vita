@@ -702,6 +702,8 @@ void katana_late_install(void) {
 	pause_bg_late_install();
 	extern void flashlight_native_late_install(void);
 	flashlight_native_late_install(); // the builtin ids of flashlight_native.c (registry)
+	extern void draw_extras_late_install(void);
+	draw_extras_late_install(); // place_meeting verify hook (draw_extras_native.c)
 	// Virtual enemy captures before pause_stack: pause_stack swaps draw_surface_ext's registry entry, and
 	// virtual_capture_install requires the registry to still hold F_DrawSurfaceExt. Installed after pause_stack (as
 	// from #115) it never installed. Both work in this order: vcapture hooks GR_Surface_Draw, which F_DrawSurfaceExt
@@ -738,6 +740,13 @@ void katana_late_install(void) {
 		extern int held_native_install(void *(*rx_alloc)(size_t));
 		debugPrintf("native controller_check: %s\n", held_native_install(katana_rx_alloc) ? "installed" : "NOT installed");
 	}
+	// Exact native controller_check_pressed (pressed_native.c): ~9-10 calls per frame in gameplay rooms at ~100 us
+	// each. Chains behind combat30.c's entry hook (installed in patch_performance), or takes its own if combat30
+	// didn't hook it. exp_pressednative0: the original script.
+	{
+		extern void pressed_native_install(void);
+		pressed_native_install();
+	}
 	extern int rope_lights;
 	if (!rope_lights) {
 		runner_function **functions = (runner_function **)so_symbol(&yoyoloader_mod, "the_functions");
@@ -751,6 +760,15 @@ void katana_late_install(void) {
 			}
 		}
 	}
+	// Idle GC gate (gc_idle.c, exact): skips idle DoGenerationalGC(-1) calls when no new GC-managed
+	// allocations occurred (g_slotObjects::allocSlot), running on >=64 allocs, room change, or 60-frame cadence.
+	// Always lets explicit collections, in-progress incremental sweeps (g_GCstate != 0), and force-single run.
+	extern void gc_idle_install(void);
+	gc_idle_install();
+	// Exact native F_InstanceExists (exists_native.c): entry-hooks F_InstanceExists directly so both registry
+	// callers (after cloth_instance_exists / instance_exists_no_trackers) and direct symbol callers use it.
+	extern void exists_native_install(void);
+	exists_native_install();
 	// Runner per-instance fast paths (runner_fast.c, exact): event dispatch through cached CEvents, instance movement
 	// and animation. exp_runnerfast0 / exp_rfdispatch0 / exp_rfmove0 / exp_rfanim0: off.
 	extern void runner_fast_install(void);
@@ -1304,6 +1322,17 @@ static void patch_performance() {
 		extern int light_array_install(void *(*rx_alloc)(size_t));
 		debugPrintf("native update_light_array: %s\n", light_array_install(katana_rx_alloc) ? "installed" : "NOT installed");
 	}
+	// update_light_array_sorted and update_light_array_ext natives (exact; light_array_native.c): cuts obj_drawactors
+	// Draw_0 and obj_pickup/obj_oil_drum light rebuilds. After particle_lights_install (which hooks them in verify).
+	{
+		extern void light_array_sorted_install(void);
+		light_array_sorted_install();
+	}
+	// draw_control native with inlined get_face_button_sprite (exact; draw_control_native.c): cuts obj_hud Draw_0.
+	{
+		extern void draw_control_install(void);
+		draw_control_install();
+	}
 	// The player's afterimage trails tint themselves from nearby lights: far lights skipped, the tint drawn natively
 	// (exact; trail_lights.c). club_7 while running: 1.9 -> 0.8 ms per frame.
 	if (!exp_flag("traillights0")) {
@@ -1364,12 +1393,20 @@ static void patch_performance() {
 			mc_off ? " (off: exp_movecontact0)" : "");
 	}
 	// place_meeting / instance_place natively (place_native.c, exact): Command_InstancePlace computes the probe box
-	// without moving the caller (one CollisionMarkDirty instead of two SetPositions) and walks the runner's R-tree with
-	// a native candidate test (filters, cached IsDecendentOf, Collision_Instance for rectangle masks).
-	// exp_placenative0 off, exp_placecmd0 keeps only the candidate test.
+	// without moving the caller (one CollisionMarkDirty instead of two SetPositions), short-circuits empty selectors
+	// via a cached object table, indexes static obj_block leaves in a uniform grid (invalidated by crt_block_notify
+	// and CollisionRemove), and walks the R-tree iteratively with an inlined native candidate test.
+	// exp_placenative0 off, exp_placecmd0 keeps only the candidate test, exp_placeblock0 disables the block grid.
 	{
 		extern void place_native_install(void);
 		place_native_install();
+	}
+	// Exact natives for block_meeting, ground_meeting, on_a_slope and jumpdown_meeting (meeting_native.c): bypasses
+	// YYC script/legacy-function plumbing by calling place_native_query() directly and reading instance vars via
+	// inlined InternalReadYYVar. Installs after place_native_install. exp_meetingnative0 keeps the original scripts.
+	{
+		extern void meeting_native_install(void);
+		meeting_native_install();
 	}
 	// Exact natives of obj_orangelight Step and obj_lightback Step, from the static recompiler kill test
 	// (work/cpu_research/kill_test/REPORT.md): the events with the runner's compare/truth/variable helpers inlined
@@ -1481,6 +1518,8 @@ static void patch_performance() {
 	extern void lag_latch_install(gml_func_entry *table);
 	lag_latch_install(table); // lagLatch (lag_latch.c), 2 by default
 	flame_lights_install(table);
+	extern void draw_extras_install(gml_func_entry *table);
+	draw_extras_install(table); // exact Draw natives: spaceoscillator, lighttunnel, 5 enemy Other_25, draw_enemy_icons
 
 	katana_display_hook_draw();
 }

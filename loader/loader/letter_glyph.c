@@ -6,23 +6,30 @@
  * node, then both freed again; plus the argument getters, the font lookup and an "M" line height.
  *
  * letter_glyph_draw does what GR_Text_Draw_Transformed does for a one-character string, in the same float operations
- * (this file is built with -ffp-contract=off; VFP vmla/vmls round twice, like separate C multiply and add), and calls
- * the runner's own Draw_String_Transformed with the same arguments, so the quad, its UVs, colour, alpha and the
- * batch it lands in come from the runner. What it leaves out has no effect outside the call: the heap buffer and
- * line node, and the SDF/drop-shadow passes, which it doesn't handle (SDF fonts fall back to the runner).
+ * (this file is built with -ffp-contract=off; VFP vmla/vmls round twice, like separate C multiply and add). For
+ * unrotated sprite fonts (all normal dialogue letters), it bypasses CFontGM::Draw_String_Transformed, CSprite::Draw
+ * and GR_Texture_Draw altogether: it reads the float/string arguments, font, sprite, glyph, frustum cull, texture
+ * page and colour directly, caches the font's "M" line height and ASCII glyph pointers, skips sincosf when
+ * angle == +0.0f, and emits the 6-vertex quad straight into Graphics::AllocVerts in the runner's exact vertex order
+ * (TL, TR, BR, BR, BL, TL), rounding order and batching. Anything else (non-sprite bitmap fonts, rotated letters,
+ * FreeType LRU fonts, non-identity world matrix, SWF/skeleton/9-slice sprites, runner profiler active) falls back to
+ * the runner's Draw_String_Transformed (still skipping Split_TextBlock). SDF fonts fall back to the runner builtin.
  *
  * Admission (anything else -> the runner's builtin): a string argument of exactly one code point (the runner's
  * utf8_strlen / utf8_extract_char) that isn't \n or \r (those make Split_TextBlock produce no line), five real
  * arguments, the current font existing (Font_Exists), and not SDF.
  *
- * The dialogue fonts are sprite fonts, so Draw_String_Transformed draws each glyph with CSprite::Draw (its own
- * frustum cull, then GR_Texture_Draw -> Graphics::AllocVerts, which already batches consecutive same-texture quads).
+ * Cost on the Vita (500 MHz, club_4_2):
+ * - Runner builtin (exp_lettertime): ~32 us/letter (Split_TextBlock 5.8 us, two MemoryManager::Free 4.9 us each,
+ *   Draw_String_Transformed 9.6 us).
+ * - Native Draw_String_Transformed path (exp_letterquad0): text(native) 8.85 +- 0.63 us/letter (8.01 us at 126 L/f).
+ * - Direct sprite-font quad path (default, exp_letterquadab in-run A/B): text(native) 3.96 +- 0.30 us/letter (3.61 us
+ *   at 97 L/f), saving -4.89 us/letter (-55.3%; -0.62 ms/frame at peak 126 letters/frame). Un-instrumented game-thread
+ *   [PROF] process A/B across 35 windows: -5.65 +- 3.53 us/letter (-0.71 +- 0.45 ms/frame at 126 letters/frame).
  *
- * Cost on the Vita (500 MHz, exp_lettertime, club_4_2): the runner's call ~32 us per letter with timers, of which
- * Split_TextBlock 5.8 us, its two MemoryManager::Free 4.9 us each, Draw_String_Transformed 9.6 us; the native call
- * 8.5-8.8 us (Draw_String_Transformed is most of it).
- *
- * exp_letterglyph0: off. exp_letterab (letter_native.c): off in every other report window. exp_letterglyphverify:
+ * exp_letterglyph0: off. exp_letterquad0: direct-quad fast path off (uses Draw_String_Transformed).
+ * exp_letterquadab: in-run A/B of the direct-quad path vs Draw_String_Transformed per report window.
+ * exp_letterab (letter_native.c): cache and glyphs off in every other report window. exp_letterglyphverify:
  * every call runs the native path with the vertex submissions (Graphics::AllocVerts) captured into scratch memory,
  * then the original for real, and compares the submissions (type, texture, format, count, every vertex byte) and the
  * font global. exp_letterglyphverifyfault: the native x coordinate one float step off (negative control).
@@ -54,6 +61,14 @@ typedef void ABI (*split_fn)(const char *, int, void *);
 typedef void *ABI (*glyph_fn)(void *, int, int);
 typedef void ABI (*free_fn)(const void *, int);
 typedef void ABI (*void_fn)(void);
+typedef const float *ABI (*frustum_fn)(void);
+typedef uint8_t *ABI (*tex_get_fn)(int, int, int, int, int);
+typedef const uint32_t *ABI (*col_array_fn)(uint32_t, float);
+
+typedef struct { uint32_t pad; uint8_t **items; } PtrArray;
+#define VSTRIDE 0x18
+typedef struct { float x, y, z; uint32_t c; float u, v; } Vert;
+_Static_assert(sizeof(Vert) == VSTRIDE, "Vert size");
 
 static getstr_fn get_string;
 static getfloat_fn get_float;
@@ -67,16 +82,64 @@ static width_fn text_width;
 static colour_fn get_colour;
 static alpha_get_fn get_alpha;
 static dst_fn draw_string;
+static alloc_verts_fn alloc_verts;
 static int *fontid, *halign, *valign;
 static void **thefont;
 static const unsigned *letter_m; /* the "M" the runner measures the line height with */
+
+/* Direct sprite-font quad symbols (resolved in quad_install) */
+static const int *font_number, *num_sprites, *tex_numb, *num_tex_groups;
+static const PtrArray *font_items, *sprite_items, *tex_textures;
+static const uint8_t *runner_profile, *ignore_cull, *view_frustum_dirty, *mark_verts;
+static const uint8_t *const *tex_load_man, *const *tex_groups;
+static const float *gr_depth, *current_matrix;
+static const float *const *view_frustum;
+static frustum_fn get_view_frustum;
+static tex_get_fn gr_texture_get;
+static col_array_fn get_colour_array;
+static float *col_array_alpha;
+static uint32_t *unmarked_col_array, *marked_col_array;
+static const uint32_t *draw_color, *draw_alpha;
 
 int letter_glyph = 1, letter_glyph_verify, letter_glyph_fault;
 extern int letter_ab, letter_ab_off; /* letter_native.c: exp_letterab */
 extern unsigned letter_draw_window, letter_line_fills, letter_line_hits;
 unsigned letter_glyph_native, letter_glyph_fallback, letter_glyph_reject[8];
 unsigned letter_glyph_verified, letter_glyph_mismatch, letter_glyph_quads, letter_glyph_unverified;
-static int installed;
+static int installed, quad_installed, letter_quad_ab, letter_quad_ab_off;
+enum { Q_ROT, Q_NONSPRITE, Q_FT, Q_PROF, Q_SUB, Q_TYPE, Q_NS, Q_TPE, Q_MAT, Q_TEX, NQ };
+static unsigned quad_hits, quad_ds, quad_culled, quad_space, quad_texcall, quad_verify_hits, quad_reject[NQ];
+
+/* Per-font cache: "M" line height and ASCII glyph pointers (valid while font/glyphs/count match). */
+#define FONT_CACHE_N 4
+typedef struct {
+	const uint8_t *font;
+	const void *glyphs;
+	int32_t count;
+	int32_t height_d4;
+	uint32_t scaley_e4;
+	int line_height;
+	int has_line_height;
+	uint8_t *ascii[128];
+	uint8_t ascii_valid[128];
+} FontCache;
+static FontCache font_cache[FONT_CACHE_N];
+static unsigned font_cache_next;
+
+static inline uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+static inline int32_t rd_i32(const uint8_t *p, size_t o) { int32_t v; memcpy(&v, p + o, 4); return v; }
+static inline uint32_t rd_u32(const uint8_t *p, size_t o) { uint32_t v; memcpy(&v, p + o, 4); return v; }
+static inline int16_t rd_i16(const uint8_t *p, size_t o) { int16_t v; memcpy(&v, p + o, 2); return v; }
+static inline uint16_t rd_u16(const uint8_t *p, size_t o) { uint16_t v; memcpy(&v, p + o, 2); return v; }
+static inline float rd_f32(const uint8_t *p, size_t o) { float v; memcpy(&v, p + o, 4); return v; }
+static inline void *rd_ptr(const uint8_t *p, size_t o) { void *v; memcpy(&v, p + o, 4); return v; }
+static inline int32_t vcvt_s32(float f) {
+	float r;
+	__asm__("vcvt.s32.f32 %0, %1" : "=t"(r) : "t"(f));
+	int32_t i;
+	memcpy(&i, &r, 4);
+	return i;
+}
 
 /* ---- exp_lettertime: the runner's text internals, timed only inside letter text calls ---- */
 extern int letter_timing;
@@ -107,7 +170,7 @@ static void ABI flush_timed(void) { TIMED(R_FLUSH, orig_flush()); }
 typedef struct { int prim, stride, count; void *tex; uint8_t *at; uint8_t bytes[MAX_BYTES]; } Submit;
 typedef struct { Submit s[MAX_QUADS]; int n, overflow; } Capture;
 static Capture *capturing; static int capture_scratch; /* 1: native pass, verts go to scratch, nothing drawn */
-static uint8_t scratch[SCRATCH_QUADS][SCRATCH_BYTES + 64];
+static uint8_t scratch[SCRATCH_QUADS][SCRATCH_BYTES + 64] __attribute__((aligned(8)));
 static Capture capture_a, capture_b;
 static void capture_close(Capture *c) {
 	if (c->n > 0 && c->s[c->n - 1].at) {
@@ -139,23 +202,337 @@ static void *ABI alloc_verts_hook(int prim, void *tex, int stride, int count) {
 	return r;
 }
 
+static FontCache *font_cache_get(const uint8_t *font) {
+	const void *glyphs = rd_ptr(font, 0x14);
+	int32_t count = rd_i32(font, 0xdc);
+	for (int i = 0; i < FONT_CACHE_N; i++) {
+		FontCache *fc = &font_cache[i];
+		if (fc->font == font && fc->glyphs == glyphs && fc->count == count)
+			return fc;
+	}
+	FontCache *fc = &font_cache[font_cache_next++ & (FONT_CACHE_N - 1)];
+	fc->font = font;
+	fc->glyphs = glyphs;
+	fc->count = count;
+	fc->has_line_height = 0;
+	memset(fc->ascii_valid, 0, sizeof(fc->ascii_valid));
+	return fc;
+}
+
+static int cached_line_height(FontCache *fc, uint8_t *font) {
+	int32_t hd4 = rd_i32(font, 0xd4);
+	uint32_t se4 = rd_u32(font, 0xe4);
+	if (fc->has_line_height && fc->height_d4 == hd4 && fc->scaley_e4 == se4)
+		return fc->line_height;
+	int h = text_height(font, letter_m);
+	fc->height_d4 = hd4;
+	fc->scaley_e4 = se4;
+	fc->line_height = h;
+	fc->has_line_height = 1;
+	return h;
+}
+
+/* Exact CFontGM::GetGlyph (0xd716b0) for fonts with no FreeType LRU cache (font+0x54 == NULL). */
+static uint8_t *glyph_bsearch(const uint8_t *const *glyphs, int32_t count, int32_t ch) {
+	if (count < 1 || !glyphs)
+		return NULL;
+	int32_t lo = 0, hi = count - 1;
+	while (lo <= hi) {
+		int32_t mid = lo + (hi - lo) / 2;
+		const uint8_t *g = glyphs[mid];
+		int32_t gc = (int32_t)rd_u16(g, 0);
+		if (gc == ch)
+			return (uint8_t *)g;
+		if (gc > ch)
+			hi = mid - 1;
+		else
+			lo = mid + 1;
+	}
+	return NULL;
+}
+
+static uint8_t *glyph_lookup(const uint8_t *font, unsigned ch) {
+	const uint8_t *const *glyphs = (const uint8_t *const *)rd_ptr(font, 0x14);
+	int32_t count = rd_i32(font, 0xdc);
+	uint8_t *g = glyph_bsearch(glyphs, count, (int32_t)ch);
+	if (!g && ch != 0x25afu)
+		g = glyph_bsearch(glyphs, count, 0x25af);
+	return g;
+}
+
+static uint8_t *cached_glyph(FontCache *fc, const uint8_t *font, unsigned ch) {
+	if (ch < 128u) {
+		if (fc->ascii_valid[ch])
+			return fc->ascii[ch];
+		uint8_t *g = glyph_lookup(font, ch);
+		fc->ascii[ch] = g;
+		fc->ascii_valid[ch] = 1;
+		return g;
+	}
+	return glyph_lookup(font, ch);
+}
+
+static inline int world_matrix_is_identity(void) {
+	uint32_t m[16];
+	memcpy(m, current_matrix + 32, sizeof(m));
+	uint32_t diff = (m[0] ^ 0x3f800000u) | m[1] | m[2]
+		| m[4] | (m[5] ^ 0x3f800000u) | m[6]
+		| m[8] | m[9] | (m[10] ^ 0x3f800000u)
+		| m[12] | m[13] | m[14];
+	return diff == 0;
+}
+
+/* Direct single-glyph quad emission for unrotated sprite fonts: reproduces CFontGM::Draw_String_Transformed
+ * (0xd7466c) -> CSprite::Draw (0xd615b0) -> GR_Texture_Draw (0xeb03e8) -> Graphics::AllocVerts bit-for-bit.
+ * Returns 1 if handled (quad emitted, or space / missing glyph / culled), 0 to fall back to draw_string. */
+static int try_sprite_quad(FontCache *fc, uint8_t *font, float dx, float dy, unsigned ch, float fx, float fy,
+		float angle, unsigned colour, float alpha) {
+	if (!(fabsf(angle) < 0.001f)) { quad_reject[Q_ROT]++; return 0; }
+	int32_t sprite_id = rd_i32(font, 0xc8);
+	if (sprite_id < 0) { quad_reject[Q_NONSPRITE]++; return 0; }
+	if (rd_ptr(font, 0x54) != NULL) { quad_reject[Q_FT]++; return 0; }
+	if (*runner_profile) { quad_reject[Q_PROF]++; return 0; }
+	/* Sprite_Exists / Sprite_Data */
+	if (sprite_id >= *num_sprites) { quad_hits++; return 1; }
+	const uint8_t *spr = sprite_items->items[sprite_id];
+	if (!spr) { quad_hits++; return 1; }
+	/* CFontGM::GetGlyph(font, ch, 1) */
+	uint8_t *g = cached_glyph(fc, font, ch);
+	if (!g) { quad_hits++; return 1; }
+	if (ch == 0x20u) { quad_hits++; quad_space++; return 1; }
+	/* CSprite::Draw admission */
+	int32_t sub_count = rd_i32(spr, 0x58);
+	if (sub_count < 1) { quad_hits++; return 1; }
+	int16_t raw_idx = rd_i16(g, 6);
+	if (raw_idx < 0 || raw_idx >= sub_count) { quad_reject[Q_SUB]++; return 0; }
+	int32_t spr_type = rd_i32(spr, 0x84);
+	if (spr_type == 1 || spr_type == 2) { quad_reject[Q_TYPE]++; return 0; }
+	const uint8_t *nineslice = (const uint8_t *)rd_ptr(spr, 0x38);
+	if (nineslice && nineslice[0x6c]) { quad_reject[Q_NS]++; return 0; }
+	uint8_t *const *tpe_arr = (uint8_t *const *)rd_ptr(spr, 0x1c);
+	if (!tpe_arr) { quad_reject[Q_TPE]++; return 0; }
+	const uint8_t *tpe = tpe_arr[raw_idx];
+	if (!tpe) { quad_reject[Q_TPE]++; return 0; }
+	/* Draw_String_Transformed coordinates */
+	float sy = dy - (float)rd_i32(font, 0x60) * fy;
+	float sx = dx + fx * (float)rd_i16(g, 12);
+	/* CSprite::Draw frustum cull */
+	float depth = *gr_depth;
+	if (!*ignore_cull) {
+		if (!world_matrix_is_identity() || !isfinite(sx) || !isfinite(sy) || !isfinite(depth)) {
+			quad_reject[Q_MAT]++;
+			return 0;
+		}
+		float r0 = (float)rd_i32(spr, 0x6c);
+		float rx = fabsf(r0 * fx);
+		float ry = fabsf(r0 * fy);
+		float rad = (rx > ry) ? rx : ry;
+		const float *fr = *view_frustum_dirty ? get_view_frustum() : *view_frustum;
+		float cx = sx + 0.0f, cy = sy + 0.0f, cz = depth + 0.0f;
+		uint32_t nrb = fbits(rad) ^ 0x80000000u;
+		float neg_r;
+		memcpy(&neg_r, &nrb, 4);
+		for (int i = 0; i < 6; i++) {
+			const float *p = fr + i * 4;
+			float d = cy * p[1];
+			d = d + cx * p[0];
+			d = d + cz * p[2];
+			d = d + p[3];
+			if (d < neg_r) {
+				quad_hits++;
+				quad_culled++;
+				return 1;
+			}
+		}
+	}
+	/* GR_Texture_Draw: check TPE crop dims (zero dims would mutate tpe) and resolve loaded texture */
+	uint16_t crop_w_u = rd_u16(tpe, 0x0c), crop_h_u = rd_u16(tpe, 0x0e);
+	if (!crop_w_u || !crop_h_u) { quad_reject[Q_TPE]++; return 0; }
+	int16_t tp = rd_i16(tpe, 0x14);
+	const uint8_t *tex_entry = NULL;
+	if (tp >= 0 && tp < *tex_numb) {
+		const uint8_t *te = tex_textures->items[tp];
+		if (te && te[0x28] && rd_ptr(te, 0) && !te[0x29]) {
+			int loaded_ok = !te[0x2a] && (!*tex_load_man || !(*tex_load_man)[0x30]);
+			if (!loaded_ok) {
+				int32_t grp = rd_i32(te, 0x20);
+				const uint8_t *groups = *tex_groups;
+				if (grp < 0 || grp >= *num_tex_groups || !groups) {
+					loaded_ok = 1;
+				} else {
+					const uint8_t *gi = groups + (size_t)grp * 0x34;
+					if (rd_i32(gi, 0x0c) != 1 || gi[0x10] != 0)
+						loaded_ok = 1;
+				}
+			}
+			if (loaded_ok)
+				tex_entry = te;
+		}
+	}
+	if (!tex_entry) {
+		quad_texcall++;
+		tex_entry = gr_texture_get(tp, 0, 0, 0, 1);
+		if (!tex_entry) { quad_reject[Q_TEX]++; return 0; }
+	}
+	void *gl_tex = rd_ptr(tex_entry, 0);
+	/* Graphics::GetColourArray(colour, alpha) */
+	uint32_t c0, c1, c2, c3;
+	uint32_t c24 = colour & 0x00ffffffu;
+	if (!*mark_verts) {
+		if (c24 == 0x00ffffffu) {
+			if (fabsf(alpha - *col_array_alpha) <= 9.999999747378752e-05f) {
+				c0 = c1 = c2 = c3 = unmarked_col_array[0];
+			} else {
+				const uint32_t *ca = get_colour_array(colour, alpha);
+				c0 = ca[0]; c1 = ca[1]; c2 = ca[2]; c3 = ca[3];
+			}
+		} else {
+			int a = vcvt_s32(alpha * 255.0f);
+			uint32_t ab = a < 0 ? 0u : (a > 255 ? 0xff000000u : ((uint32_t)a << 24));
+			c0 = c1 = c2 = c3 = ab | c24;
+		}
+	} else {
+		const uint32_t *ca = get_colour_array(colour, alpha);
+		c0 = ca[0]; c1 = ca[1]; c2 = ca[2]; c3 = ca[3];
+	}
+	/* GR_Texture_Draw geometry & UVs (unrotated: fabsf(angle) < 0.001f -> fabsf(rad_angle) < 0.001f) */
+	float xorig = (float)rd_i32(spr, 0x64);
+	float yorig = (float)rd_i32(spr, 0x68);
+	float y0_rel = -(fy * (yorig - (float)rd_i16(tpe, 0x0a)));
+	float x0_rel = -(fx * (xorig - (float)rd_i16(tpe, 0x08)));
+	Vert *v = (Vert *)alloc_verts(4, gl_tex, VSTRIDE, 6);
+	if (!v) { quad_hits++; return 1; }
+	float y1_rel = y0_rel + fy * (float)(int16_t)crop_h_u;
+	float x1_rel = x0_rel + fx * (float)(int16_t)crop_w_u;
+	float vx0 = x0_rel + sx;
+	float vy0 = y0_rel + sy;
+	float vx1 = x1_rel + sx;
+	float vy1 = y1_rel + sy;
+	int16_t src_x = rd_i16(tpe, 0x00), src_y = rd_i16(tpe, 0x02);
+	int16_t src_w = rd_i16(tpe, 0x04), src_h = rd_i16(tpe, 0x06);
+	float inv_w = rd_f32(tex_entry, 8), inv_h = rd_f32(tex_entry, 12);
+	float u0 = inv_w * (float)src_x;
+	float v0 = inv_h * (float)src_y;
+	float u1 = inv_w * (float)((int32_t)src_x + (int32_t)src_w);
+	float v1 = inv_h * (float)((int32_t)src_y + (int32_t)src_h);
+	/* Vertex order in GR_Texture_Draw: TL, TR, BR, BR, BL, TL */
+	Vert tl = { vx0, vy0, depth, c0, u0, v0 };
+	Vert tr = { vx1, vy0, depth, c1, u1, v0 };
+	Vert br = { vx1, vy1, depth, c2, u1, v1 };
+	Vert bl = { vx0, vy1, depth, c3, u0, v1 };
+	v[0] = tl;
+	v[1] = tr;
+	v[2] = br;
+	v[3] = br;
+	v[4] = bl;
+	v[5] = tl;
+	quad_hits++;
+	return 1;
+}
+
 /* GR_Text_Draw_Transformed (0xea9e60) for one line holding one character, called with line separation -1 and
  * width -1 by F_DrawTextTransformed. 0: not handled, nothing done. */
 static int glyph(const RV *args, int fault) {
 	if ((args[2].kind & 0x00ffffff) != 1) { letter_glyph_reject[5]++; return 0; }
 	for (int i = 0; i < 6; i++)
 		if (i != 2 && (args[i].kind & 0x00ffffff) != 0) { letter_glyph_reject[6]++; return 0; }
+	int use_quad = quad_installed && !letter_quad_ab_off;
+	unsigned line[2];
+	uint8_t *font;
+	float x, y, xs, ys, angle;
+	if (use_quad) {
+		uintptr_t ref_ptr;
+		memcpy(&ref_ptr, &args[2].value, 4);
+		const char *text = ref_ptr ? *(const char *const *)ref_ptr : NULL;
+		if (!text || !text[0]) { letter_glyph_reject[0]++; return 0; }
+		unsigned ch;
+		if ((uint8_t)text[0] < 0x80u) {
+			if (text[1] != '\0') { letter_glyph_reject[0]++; return 0; }
+			ch = (unsigned)(uint8_t)text[0];
+		} else {
+			if (utf8_length(text) != 1) { letter_glyph_reject[0]++; return 0; }
+			const char *p = text;
+			ch = utf8_char(&p);
+		}
+		line[0] = ch; line[1] = 0;
+		if (!ch || ch == '\n' || ch == '\r') { letter_glyph_reject[1]++; return 0; }
+		int fid = *fontid;
+		if (fid < 0 || fid >= *font_number) { letter_glyph_reject[2]++; return 0; }
+		font = font_items->items[fid];
+		if (!font) { letter_glyph_reject[2]++; return 0; }
+		if (font[0xef]) { letter_glyph_reject[3]++; return 0; } /* SDF: Font_Start_Rendering_SDF, shadows */
+		x = (float)args[0].value; y = (float)args[1].value;
+		xs = (float)args[3].value; ys = (float)args[4].value;
+		angle = (float)args[5].value;
+		*thefont = font;
+		FontCache *fc = font_cache_get(font);
+		float sn, cs;
+		int angle_zero = fbits(angle) == 0;
+		if (angle_zero) {
+			sn = 0.0f;
+			cs = 1.0f;
+		} else {
+			float a = angle * 3.1415927410125732f;
+			a = a / 180.0f;
+			((sincos_fn)*sincos_slot)(a, &sn, &cs);
+		}
+		int va = *valign;
+		if (va == 2 || va == 1) {
+			int sep = cached_line_height(fc, font);
+			float h = (float)sep, cy = cs * ys, sy = sn * ys;
+			float down_y = cy * h, down_x = sy * h; /* s26, s28 */
+			if (va == 2) {
+				float n = 1.0f;
+				x = x - n * down_x;
+				y = y - n * down_y;
+			} else {
+				float n = 1.0f, hx = down_x * n, hy = down_y * n;
+				x = x - hx * 0.5f;
+				y = y - hy * 0.5f;
+			}
+		}
+		float fx = rd_f32(font, 0xe0) * xs, fy = rd_f32(font, 0xe4) * ys;
+		float off = 0.0f;
+		int ha = *halign;
+		if (ha == 1) {
+			float w = (float)text_width(font, line, 0.0f);
+			w = w * xs;
+			off = w * -0.5f;
+		} else if (ha == 2) {
+			float w = (float)text_width(font, line, 0.0f);
+			off = -(w * xs);
+		}
+		unsigned colour = *draw_color;
+		float alpha = (float)(*draw_alpha) / 255.0f;
+		float dx, dy;
+		if (angle_zero && ha == 0) {
+			dx = x + 0.0f;
+			dy = y + 0.0f;
+		} else {
+			dx = x + cs * off;
+			dy = y + (-sn) * off;
+			dx = dx + sn * 0.0f;
+			dy = dy + cs * 0.0f;
+		}
+		if (fault)
+			dx = nextafterf(dx, INFINITY);
+		if (try_sprite_quad(fc, font, dx, dy, ch, fx, fy, angle, colour, alpha))
+			return 1;
+		quad_ds++;
+		draw_string(font, dx, dy, line, fx, fy, angle, colour, alpha);
+		return 1;
+	}
 	/* F_DrawTextTransformed's argument order: the string first, then x, y, xscale, yscale, angle */
 	const char *text = get_string(args, 2);
 	if (!text || utf8_length(text) != 1) { letter_glyph_reject[0]++; return 0; }
 	const char *p = text;
-	unsigned line[2] = { utf8_char(&p), 0 };
+	line[0] = utf8_char(&p); line[1] = 0;
 	if (!line[0] || line[0] == '\n' || line[0] == '\r') { letter_glyph_reject[1]++; return 0; }
 	if (!font_exists(*fontid)) { letter_glyph_reject[2]++; return 0; }
-	uint8_t *font = font_data(*fontid);
+	font = font_data(*fontid);
 	if (!font || font[0xef]) { letter_glyph_reject[3]++; return 0; } /* SDF: Font_Start_Rendering_SDF, shadows */
-	float x = get_float(args, 0), y = get_float(args, 1), xs = get_float(args, 3), ys = get_float(args, 4);
-	float angle = get_float(args, 5);
+	x = get_float(args, 0); y = get_float(args, 1); xs = get_float(args, 3); ys = get_float(args, 4);
+	angle = get_float(args, 5);
 	*thefont = font;
 	float a = angle * 3.1415927410125732f;
 	a = a / 180.0f;
@@ -192,6 +569,7 @@ static int glyph(const RV *args, int fault) {
 	dy = dy + cs * 0.0f;
 	if (fault)
 		dx = nextafterf(dx, INFINITY);
+	quad_ds++;
 	draw_string(font, dx, dy, line, fx, fy, angle, colour, alpha);
 	return 1;
 }
@@ -211,18 +589,27 @@ static int same_capture(const Capture *a, const Capture *b) {
 static void verify(const RV *args, void (*original)(void *), void *ctx) {
 	Capture *native = &capture_a, *gml = &capture_b;
 	void *font_before = *thefont;
+	float col_alpha_before = col_array_alpha ? *col_array_alpha : 0.0f;
+	uint32_t unmarked_before[4], marked_before[4];
+	if (unmarked_col_array) memcpy(unmarked_before, unmarked_col_array, sizeof(unmarked_before));
+	if (marked_col_array) memcpy(marked_before, marked_col_array, sizeof(marked_before));
+	unsigned qh_before = quad_hits;
 	memset(native, 0, sizeof(*native)); memset(gml, 0, sizeof(*gml));
 	capturing = native; capture_scratch = 1;
 	int handled = glyph(args, letter_glyph_fault);
 	capture_close(native);
 	void *font_native = *thefont;
 	*thefont = font_before;
+	if (col_array_alpha) *col_array_alpha = col_alpha_before;
+	if (unmarked_col_array) memcpy(unmarked_col_array, unmarked_before, sizeof(unmarked_before));
+	if (marked_col_array) memcpy(marked_col_array, marked_before, sizeof(marked_before));
 	capturing = gml; capture_scratch = 0;
 	original(ctx);
 	capture_close(gml);
 	capturing = NULL;
 	if (!handled) { letter_glyph_unverified++; return; }
 	letter_glyph_verified++;
+	if (quad_hits != qh_before) quad_verify_hits++;
 	letter_glyph_quads += gml->n;
 	if (font_native != *thefont || !same_capture(native, gml)) {
 		if (letter_glyph_mismatch++ < 8) {
@@ -280,7 +667,6 @@ int letter_glyph_draw(const RV *args, void (*original)(void *), void *ctx) {
 static int *cur_count, *last_prim, *last_vsize;
 static void **last_tex;
 static uint8_t **src_verts;
-static alloc_verts_fn alloc_verts;
 typedef void ABI (*set_int_fn)(int);
 typedef void ABI (*set_float_fn)(float);
 static set_int_fn set_colour;
@@ -291,7 +677,6 @@ int letter_glow_verify, letter_glow_fault;
 unsigned letter_glow_cheap_n, letter_glow_cheap_slow, letter_glow_cheap_zero, letter_glow_cheap_fallback;
 unsigned letter_glow_verified, letter_glow_vmismatch, letter_glow_vunverified;
 float letter_glow_vmaxerr;
-#define VSTRIDE 0x18
 
 static RV real_rv(double v) { RV r = { v, 0, 0 }; return r; }
 
@@ -458,6 +843,52 @@ void letter_glyph_text_end(uint64_t us) {
 	in_text = 0;
 }
 
+static int quad_install(uintptr_t f_text) {
+#define QRESOLVE(v, t, n) do { v = (t)so_symbol(&yoyoloader_mod, n); if (!v) return 0; } while (0)
+	uintptr_t ds = (uintptr_t)draw_string, cs_draw, tex_draw, get_glyph;
+	QRESOLVE(cs_draw, uintptr_t, "_ZN7CSprite4DrawEffffffjf");
+	QRESOLVE(tex_draw, uintptr_t, "_Z15GR_Texture_DrawP12YYTPageEntryfffffffjf");
+	QRESOLVE(get_glyph, uintptr_t, "_ZN7CFontGM8GetGlyphEib");
+	/* Confirm the exact analyzed runner functions and unhooked prologues before bypassing them. */
+	if (f_text - ds != 0xddddf8 - 0xd7466c || *(uint32_t *)ds != 0xe92d4ff0)
+		return 0;
+	if (f_text - cs_draw != 0xddddf8 - 0xd615b0 || *(uint32_t *)cs_draw != 0xe92d4ff0)
+		return 0;
+	if (tex_draw - f_text != 0xeb03e8 - 0xddddf8 || *(uint32_t *)tex_draw != 0xe92d4ff0)
+		return 0;
+	if (f_text - get_glyph != 0xddddf8 - 0xd716b0 || *(uint32_t *)get_glyph != 0xe92d4bf0)
+		return 0;
+	QRESOLVE(alloc_verts, alloc_verts_fn, "_ZN8Graphics10AllocVertsE9ePrimTypePvii");
+	QRESOLVE(font_number, const int *, "_ZN9Font_Main6numberE");
+	QRESOLVE(font_items, const PtrArray *, "_ZN9Font_Main5itemsE");
+	QRESOLVE(num_sprites, const int *, "g_NumberOfSprites");
+	QRESOLVE(sprite_items, const PtrArray *, "g_SpriteItems");
+	QRESOLVE(runner_profile, const uint8_t *, "g_bProfile");
+	QRESOLVE(ignore_cull, const uint8_t *, "_ZN7CSprite13ms_ignoreCullE");
+	QRESOLVE(gr_depth, const float *, "GR_Depth");
+	QRESOLVE(current_matrix, const float *, "m_CurrentMatrix");
+	QRESOLVE(view_frustum_dirty, const uint8_t *, "_ZN8Graphics18m_ViewFrustumDirtyE");
+	QRESOLVE(view_frustum, const float *const *, "_ZN8Graphics13m_ViewFrustumE");
+	QRESOLVE(get_view_frustum, frustum_fn, "_ZN8Graphics14GetViewFrustumEv");
+	QRESOLVE(tex_numb, const int *, "tex_numb");
+	QRESOLVE(tex_textures, const PtrArray *, "tex_textures");
+	QRESOLVE(tex_load_man, const uint8_t *const *, "g_pTexLoadMan");
+	QRESOLVE(num_tex_groups, const int *, "g_NumTextureGroupInfo");
+	QRESOLVE(tex_groups, const uint8_t *const *, "g_TextureGroupInfo");
+	QRESOLVE(gr_texture_get, tex_get_fn, "_Z14GR_Texture_Getibbbb");
+	QRESOLVE(get_colour_array, col_array_fn, "_ZN8Graphics14GetColourArrayEjf");
+	QRESOLVE(col_array_alpha, float *, "ColArrayAlpha");
+	QRESOLVE(unmarked_col_array, uint32_t *, "UnMarkedColArray");
+	QRESOLVE(marked_col_array, uint32_t *, "MarkedColArray");
+	QRESOLVE(mark_verts, const uint8_t *, "g_MarkVerts");
+	QRESOLVE(draw_color, const uint32_t *, "Draw_Color");
+	QRESOLVE(draw_alpha, const uint32_t *, "Draw_Alpha");
+#undef QRESOLVE
+	letter_quad_ab = exp_flag("letterquadab");
+	quad_installed = 1;
+	return 1;
+}
+
 void letter_glyph_report(int frames) {
 	if (!installed || frames <= 0)
 		return;
@@ -471,15 +902,23 @@ void letter_glyph_report(int frames) {
 		debugPrintf("[LETTERCACHE] verify: %u cached lookups checked, %u mismatches (totals)\n", letter_cache_checked,
 			letter_cache_mismatch);
 	if (letter_glyph_native || letter_glyph_fallback)
-		debugPrintf("[LETTERGLYPH] native %.1f fallback %.1f per frame (rejects len %u nl %u font %u sdf %u sprite %u)%s\n",
-			(float)letter_glyph_native / frames, (float)letter_glyph_fallback / frames, letter_glyph_reject[0],
+		debugPrintf("[LETTERGLYPH] native %.1f (quad %.1f ds %.1f cull %u sp %u tex %u) fallback %.1f per frame "
+			"(rejects len %u nl %u font %u sdf %u sprite %u; qrej %u %u %u %u %u %u %u %u %u %u)%s%s\n",
+			(float)letter_glyph_native / frames, (float)quad_hits / frames, (float)quad_ds / frames, quad_culled,
+			quad_space, quad_texcall, (float)letter_glyph_fallback / frames, letter_glyph_reject[0],
 			letter_glyph_reject[1], letter_glyph_reject[2], letter_glyph_reject[3], letter_glyph_reject[4],
-			letter_ab_off ? " (A/B: off)" : "");
+			quad_reject[0], quad_reject[1], quad_reject[2], quad_reject[3], quad_reject[4], quad_reject[5],
+			quad_reject[6], quad_reject[7], quad_reject[8], quad_reject[9],
+			letter_ab_off ? " (A/B: off)" : "",
+			letter_quad_ab ? (letter_quad_ab_off ? " | quad A/B: off" : " | quad A/B: on") : "");
 	if (letter_glyph_verify)
-		debugPrintf("[LETTERGLYPH] verify: %u calls compared (%u quads), %u mismatches, %u not handled (totals; rejects %u %u %u %u %u %u %u)%s\n",
-			letter_glyph_verified, letter_glyph_quads, letter_glyph_mismatch, letter_glyph_unverified,
+		debugPrintf("[LETTERGLYPH] verify: %u calls compared (%u direct-quad, %u quads), %u mismatches, %u not handled "
+			"(totals; rejects %u %u %u %u %u %u %u; qrej %u %u %u %u %u %u %u %u %u %u)%s\n",
+			letter_glyph_verified, quad_verify_hits, letter_glyph_quads, letter_glyph_mismatch, letter_glyph_unverified,
 			letter_glyph_reject[0], letter_glyph_reject[1], letter_glyph_reject[2], letter_glyph_reject[3],
 			letter_glyph_reject[4], letter_glyph_reject[5], letter_glyph_reject[6],
+			quad_reject[0], quad_reject[1], quad_reject[2], quad_reject[3], quad_reject[4], quad_reject[5],
+			quad_reject[6], quad_reject[7], quad_reject[8], quad_reject[9],
 			letter_glyph_fault ? " | fault on" : "");
 	if (letter_timing) {
 		static const char *const names[NR] = { "split", "drawstring", "allocverts", "getglyph", "free", "flush",
@@ -493,9 +932,13 @@ void letter_glyph_report(int frames) {
 		memset(letter_glyph_time_n, 0, sizeof(letter_glyph_time_n));
 	}
 	letter_glyph_native = letter_glyph_fallback = 0;
+	quad_hits = quad_ds = quad_culled = quad_space = quad_texcall = 0;
 	memset(letter_glyph_reject, 0, sizeof(letter_glyph_reject));
+	memset(quad_reject, 0, sizeof(quad_reject));
 	if (letter_ab)
 		letter_ab_off = !letter_ab_off;
+	if (letter_quad_ab)
+		letter_quad_ab_off = !letter_quad_ab_off;
 }
 
 int letter_glyph_install(void *(*entry_hook)(uintptr_t entry, void *replacement)) {
@@ -539,6 +982,8 @@ int letter_glyph_install(void *(*entry_hook)(uintptr_t entry, void *replacement)
 	letter_glyph_verify = exp_flag("letterglyphverify");
 	letter_glyph_fault = letter_glyph_verify && exp_flag("letterglyphverifyfault");
 	int timing = exp_flag("lettertime"); // letter_timing itself is set later in the boot
+	if (!exp_flag("letterquad0") && !quad_install(f_text))
+		debugPrintf("letter quad: direct quad NOT installed\n");
 	if (!glow_install())
 		debugPrintf("letter glow: cheap glow NOT installed\n");
 	if (letter_glyph_verify || timing || letter_glow_verify) {

@@ -344,6 +344,17 @@ static void *controller_check_pressed(void *self, void *other, void *result, int
 	return result;
 }
 
+// Chain a native replacement (pressed_native.c) behind combat30's entry hook on controller_check_pressed.
+// Returns 1 if combat30 owns the entry hook (wrap receives its trampoline), 0 if combat30 did not hook it.
+int combat30_wrap_controller_check_pressed(void *(*wrap)(void *orig)) {
+	if (!orig_controller_check_pressed)
+		return 0;
+	void *wrapped = wrap((void *)orig_controller_check_pressed);
+	if (wrapped)
+		orig_controller_check_pressed = (gml_script_fn)wrapped;
+	return 1;
+}
+
 static void *bullettime_check(void *self, void *other, void *result, int argc, void **args) {
 	void *r = orig_bullettime_check(self, other, result, argc, args);
 	if (c30_active && orig_controller_check_pressed) {

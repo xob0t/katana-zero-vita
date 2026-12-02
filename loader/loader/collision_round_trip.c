@@ -77,6 +77,8 @@ typedef const char *AAPCS (*name_fn)(int obj);
 
 int collision_round_trip = 1; // collisionRoundTrip (yyl.cfg)
 int crt_ab, crt_ab_off, crt_prof, crt_stat, crt_verify;
+void (*crt_block_notify)(void *tree, void *inst);
+int crt_block_notify_ready;
 static int crt_fault, crt_research, installed;
 unsigned crt_updates, crt_noop, crt_skipped, crt_drain_us, crt_drains, crt_drained;
 
@@ -169,6 +171,35 @@ static void shadow_remove(void *live, const float *min, const float *max, void *
 // ---- Hooks ----
 static void stat_update(void *inst, int kind, uint32_t us); // kind 0 real move, 1 no-op run, 2 skipped
 
+// Exact read-only check for whether crt_update(inst) would currently skip a round-trip UpdateTree reinsertion
+// without modifying the R-tree, shadow trees, or profiling counters.
+int crt_would_skip(void *inst) {
+	if (!installed || !inst || !collision_round_trip || (crt_ab && crt_ab_off) || crt_verify || crt_prof || crt_stat)
+		return 0;
+	uint32_t f = word(inst, 0x7c);
+	if (!(f & 0x8000u))
+		return 0;
+	void *obj = (void *)(uintptr_t)word(inst, 0x68);
+	if (!obj)
+		return 0;
+	int domain = (f & 0x4000000u) ? 2 : (int)((f >> 25) & 1);
+	void *tree = collision_trees[domain];
+	if (!tree || ((uint8_t *)tree)[4])
+		return 0;
+	uint32_t of = word(obj, 0x50);
+	if (!(of & 0x10u))
+		return 0;
+	if (!(of & 0x28u) && !*add_all_objects && !(f & 0x20u))
+		return 0;
+	if ((f & 0x200000u) && *managed_objects)
+		return 0;
+	const float *bb = (const float *)((const uint8_t *)inst + 0xec);
+	Rect nr = { bb[0] < bb[2] ? bb[0] : bb[2], bb[1] < bb[3] ? bb[1] : bb[3],
+		bb[0] > bb[2] ? bb[0] : bb[2], bb[1] > bb[3] ? bb[1] : bb[3] };
+	Record *r = lookup(inst);
+	return r && r->tree == tree && r->epoch == epoch && !memcmp(&r->r, &nr, sizeof(Rect));
+}
+
 // Called by move_contact_native.c's CollisionUpdate hook (in front of the runner's CollisionUpdate) when no native
 // move is armed. Returns true when the update was handled here (skipped), false to run the original.
 bool crt_update(void *inst, const float *old_box, update_fn orig) {
@@ -236,6 +267,8 @@ void crt_insert(void *tree, const void *branch, int level) {
 	r->tree = tree;
 	r->epoch = epoch;
 	r->r = b->r;
+	if (crt_block_notify && !in_remove)
+		crt_block_notify(tree, b->data);
 	// external leaf insert (not CollisionUpdate's, not RemoveRect's orphan reinsertion): mirror on the shadow
 	if (crt_verify && !in_update && !in_remove)
 		shadow_insert(tree, b);
@@ -246,8 +279,11 @@ void crt_remove_rect_leave(void) { in_remove--; }
 unsigned crt_ctors;
 static void *AAPCS tree_ctor(void *tree, int nodes) {
 	epoch++;
-	if (!in_shadow_op)
+	if (!in_shadow_op) {
 		crt_ctors++;
+		if (crt_block_notify)
+			crt_block_notify(tree, NULL);
+	}
 	void *r = original_ctor(tree, nodes);
 	if (crt_verify && !in_shadow_op) {
 		int slot = -1;
@@ -888,6 +924,7 @@ int crt_install(uintptr_t runner_bias, void *insert_original) {
 			crt_verify = 0;
 		debugPrintf("collision round trips: verify %s\n", crt_verify ? "on" : "NOT available");
 	}
+	crt_block_notify_ready = 1;
 	installed = 1;
 	return 1;
 }

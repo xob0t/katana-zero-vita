@@ -5,7 +5,7 @@ hand. `tests/test_exp_flags.py` fails when it is out of date. What each switch d
 [DEVELOPING.md](DEVELOPING.md#feature-map) (every switch must be named there) and the owning file's header
 comment. Kinds are guessed from the name.
 
-291 switches.
+345 switches.
 
 | Switch | Owner | Also read in | Kind |
 |---|---|---|---|
@@ -60,12 +60,24 @@ comment. Kinds are guessed from the name.
 | `exp_dossierexact0` | `dossier_native.c` |  | off-switch |
 | `exp_dossiernative0` | `katana.c` |  | off-switch |
 | `exp_dossierverify` | `dossier_native.c` |  | verify |
+| `exp_drawctrl0` | `draw_control_native.c` |  | off-switch |
+| `exp_drawctrlab` | `draw_control_native.c` |  | A/B |
+| `exp_drawctrlfault` | `draw_control_native.c` |  | negative control |
+| `exp_drawctrlverify` | `draw_control_native.c` | `draw_extras_native.c` | verify |
+| `exp_drawextras0` | `draw_extras_native.c` |  | off-switch |
+| `exp_drawextrasab` | `draw_extras_native.c` |  | A/B |
+| `exp_drawextrasfault` | `draw_extras_native.c` |  | negative control |
+| `exp_drawextrasverify` | `draw_extras_native.c` |  | verify |
 | `exp_droidcopy` | `apk_prefetch.c` |  | other |
 | `exp_dustnative0` | `katana.c` |  | off-switch |
 | `exp_dynrestest` | `katana_display.c` |  | other |
 | `exp_emberdraw0` | `katana.c` |  | off-switch |
 | `exp_emberdrawab` | `ember_draw.c` |  | A/B |
 | `exp_emberdrawverify` | `ember_draw.c` |  | verify |
+| `exp_existsab` | `exists_native.c` |  | A/B |
+| `exp_existsfault` | `exists_native.c` |  | negative control |
+| `exp_existsnative0` | `exists_native.c` |  | off-switch |
+| `exp_existsverify` | `exists_native.c` |  | verify |
 | `exp_explokeep` | `explosion_lite.c` |  | other |
 | `exp_explorng` | `explosion_lite.c` |  | other |
 | `exp_exploshot` | `explosion_lite.c` |  | other |
@@ -95,6 +107,8 @@ comment. Kinds are guessed from the name.
 | `exp_fxembers0` | `fx_rate.c` |  | off-switch |
 | `exp_gamecore0` | `main.c` |  | off-switch |
 | `exp_gcalloc` | `gcalloc.c` |  | other |
+| `exp_gcidle0` | `gc_idle.c` |  | off-switch |
+| `exp_gcidleab` | `gc_idle.c` |  | A/B |
 | `exp_glowrest0` | `glow_rest.c` |  | off-switch |
 | `exp_glowverify` | `glow_rest.c` |  | verify |
 | `exp_hangdump` | `hang_watch.c` |  | other |
@@ -107,9 +121,19 @@ comment. Kinds are guessed from the name.
 | `exp_hudsparksverify` | `hud_sparks.c` |  | verify |
 | `exp_hzlaser0` | `hazard_native.c` | `katana.c` | off-switch |
 | `exp_hzlaserab` | `hazard_native.c` |  | A/B |
+| `exp_hzlaserdraw0` | `hazard_native.c` |  | off-switch |
+| `exp_hzlaserdrawab` | `hazard_native.c` |  | A/B |
+| `exp_hzlaserdrawfault` | `hazard_native.c` |  | negative control |
+| `exp_hzlaserdrawprof` | `hazard_native.c` |  | profiling |
+| `exp_hzlaserdrawverify` | `hazard_native.c` | `draw_extras_native.c`, `light_array_native.c` | verify |
 | `exp_hzlaserfault` | `hazard_native.c` |  | negative control |
 | `exp_hzlaserprof` | `hazard_native.c` |  | profiling |
 | `exp_hzlaserverify` | `hazard_native.c` |  | verify |
+| `exp_hztile0` | `hazard_native.c` |  | off-switch |
+| `exp_hztileab` | `hazard_native.c` |  | A/B |
+| `exp_hztilefault` | `hazard_native.c` |  | negative control |
+| `exp_hztileprof` | `hazard_native.c` |  | profiling |
+| `exp_hztileverify` | `hazard_native.c` |  | verify |
 | `exp_inputnative0` | `katana.c` |  | off-switch |
 | `exp_laserab` | `laser_native.c` |  | A/B |
 | `exp_laserfast0` | `laser_native.c` |  | off-switch |
@@ -135,6 +159,8 @@ comment. Kinds are guessed from the name.
 | `exp_letterglyphverify` | `letter_glyph.c` |  | verify |
 | `exp_letterglyphverifyfault` | `letter_glyph.c` |  | negative control |
 | `exp_letternative0` | `katana.c` |  | off-switch |
+| `exp_letterquad0` | `letter_glyph.c` |  | off-switch |
+| `exp_letterquadab` | `letter_glyph.c` |  | A/B |
 | `exp_lettertime` | `letter_glyph.c` | `katana.c` | profiling |
 | `exp_lightarray0` | `katana.c` |  | off-switch |
 | `exp_lightarrayclosefault` | `light_array_native.c` |  | negative control |
@@ -143,15 +169,28 @@ comment. Kinds are guessed from the name.
 | `exp_lightarrayverify` | `light_array_native.c` |  | verify |
 | `exp_lightbacknative0` | `katana.c` |  | off-switch |
 | `exp_lightfast0` | `katana.c` |  | off-switch |
+| `exp_lightfb0` | `light_fast_inline.c` |  | off-switch |
+| `exp_lightfbab` | `light_fast_inline.c` |  | A/B |
+| `exp_lightfbfault` | `light_fast_inline.c` |  | negative control |
+| `exp_lightfbverify` | `light_fast_inline.c` |  | verify |
 | `exp_lighting60` | `katana_display.c` |  | other |
 | `exp_lightmapbig` | `katana.c` |  | other |
 | `exp_lightparts` | `katana.c` |  | other |
+| `exp_lightsorted0` | `light_array_native.c` |  | off-switch |
+| `exp_lightsortedab` | `light_array_native.c` |  | A/B |
+| `exp_lightsortedfault` | `light_array_native.c` |  | negative control |
+| `exp_lightsortedverify` | `light_array_native.c` |  | verify |
 | `exp_logformatverify` | `main.c` |  | verify |
 | `exp_mcab` | `move_contact_native.c` |  | A/B |
 | `exp_mcdiff` | `move_contact_native.c` |  | other |
 | `exp_mcdiffbreak` | `move_contact_native.c` |  | negative control |
 | `exp_mcprof` | `move_contact_native.c` |  | profiling |
 | `exp_mcverify` | `move_contact_native.c` |  | verify |
+| `exp_meetingab` | `meeting_native.c` |  | A/B |
+| `exp_meetingfault` | `meeting_native.c` |  | negative control |
+| `exp_meetingnative0` | `meeting_native.c` |  | off-switch |
+| `exp_meetingprof` | `meeting_native.c` |  | profiling |
+| `exp_meetingverify` | `meeting_native.c` |  | verify |
 | `exp_minecartnative0` | `katana.c` |  | off-switch |
 | `exp_movecontact0` | `katana.c` |  | off-switch |
 | `exp_nativebbox0` | `katana.c` |  | off-switch |
@@ -169,7 +208,7 @@ comment. Kinds are guessed from the name.
 | `exp_parambuf16` | `main.c` |  | other |
 | `exp_particleab` | `particle_native.c` |  | A/B |
 | `exp_particlelights0` | `katana.c` |  | off-switch |
-| `exp_particlelightsverify` | `particle_lights.c` |  | verify |
+| `exp_particlelightsverify` | `particle_lights.c` | `light_array_native.c` | verify |
 | `exp_particlenative0` | `particle_native.c` |  | off-switch |
 | `exp_particleverify` | `particle_native.c` |  | verify |
 | `exp_pausestackab` | `pause_stack.c` |  | A/B |
@@ -178,12 +217,18 @@ comment. Kinds are guessed from the name.
 | `exp_pausetilesab` | `pause_bg.c` |  | A/B |
 | `exp_pausetilesverify` | `pause_bg.c` |  | verify |
 | `exp_placeab` | `place_native.c` |  | A/B |
+| `exp_placeblock0` | `place_native.c` |  | off-switch |
+| `exp_placeblockab` | `place_native.c` |  | A/B |
 | `exp_placecmd0` | `place_native.c` |  | off-switch |
 | `exp_placenative0` | `place_native.c` |  | off-switch |
 | `exp_placeprof` | `place_native.c` |  | profiling |
 | `exp_placeverify` | `place_native.c` |  | verify |
 | `exp_placeverifyfault` | `place_native.c` |  | negative control |
 | `exp_pool3k` | `main.c` |  | other |
+| `exp_pressedab` | `pressed_native.c` |  | A/B |
+| `exp_pressedfault` | `pressed_native.c` |  | negative control |
+| `exp_pressednative0` | `pressed_native.c` |  | off-switch |
+| `exp_pressedverify` | `pressed_native.c` |  | verify |
 | `exp_psychab` | `psych_fix.c` |  | A/B |
 | `exp_psychcutab` | `psych_fix.c` |  | A/B |
 | `exp_psychground0` | `psych_fix.c` |  | off-switch |
@@ -223,11 +268,16 @@ comment. Kinds are guessed from the name.
 | `exp_rfab` | `runner_fast.c` |  | A/B |
 | `exp_rfabanim` | `runner_fast.c` |  | other |
 | `exp_rfabdispatch` | `runner_fast.c` |  | other |
+| `exp_rfabdraw` | `runner_fast.c` |  | other |
 | `exp_rfabmove` | `runner_fast.c` |  | other |
+| `exp_rfabstep` | `runner_fast.c` |  | other |
 | `exp_rfanim0` | `runner_fast.c` |  | off-switch |
 | `exp_rfdispatch0` | `runner_fast.c` |  | off-switch |
+| `exp_rfdraw0` | `runner_fast.c` |  | off-switch |
+| `exp_rfdrawfault` | `runner_fast.c` |  | negative control |
 | `exp_rfmove0` | `runner_fast.c` |  | off-switch |
 | `exp_rfprof` | `runner_fast.c` |  | profiling |
+| `exp_rfstep0` | `runner_fast.c` |  | off-switch |
 | `exp_roomlighting1` | `room_lighting.c` |  | other |
 | `exp_ropefast0` | `katana.c` |  | off-switch |
 | `exp_runnerfast0` | `runner_fast.c` |  | off-switch |
@@ -291,6 +341,10 @@ comment. Kinds are guessed from the name.
 | `exp_vcapab` | `katana.c` |  | A/B |
 | `exp_vcapexact` | `katana.c` |  | other |
 | `exp_vcapture0` | `katana.c` |  | off-switch |
+| `exp_vcdefer0` | `virtual_capture.c` |  | off-switch |
+| `exp_vcdeferab` | `virtual_capture.c` |  | A/B |
+| `exp_vcdeferfault` | `virtual_capture.c` |  | negative control |
+| `exp_vcdeferverify` | `virtual_capture.c` |  | verify |
 | `exp_visab` | `visibility_native.c` |  | A/B |
 | `exp_visibilitynative0` | `katana.c` |  | off-switch |
 | `exp_visverify` | `visibility_native.c` |  | verify |
