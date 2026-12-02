@@ -612,6 +612,9 @@ static int barrier_deferrable(unsigned hook, const uint32_t *args) {
 }
 /* For title_pages.c: a capture waiting to be materialized (a runner barrier such as FlushTexture would draw it). */
 int virtual_capture_busy(void) { return installed && (virtual_target || pending); }
+/* For spritedraw_native.c: while a virtual surface is the active render target, GetViewFrustum returns the
+ * virtual surface's frustum (only for callers whitelisted by return address, including CSprite::Draw). */
+int virtual_capture_in_target(void) { return installed && virtual_target; }
 static void materialize(unsigned reason, unsigned line);
 /* For katana_display.c / page_restore.c / title_pages.c between frames (after swap, no scene open): materialize any
  * closed pending capture and end its 70x70 scene with glFinish() so a following texture flush / page restore sees

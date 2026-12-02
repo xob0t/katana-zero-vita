@@ -42,6 +42,7 @@ set(EXACT_SOURCES
   loader/shadow_native.c
   loader/smoke_create.c
   loader/smokestep_native.c
+  loader/spritedraw_native.c
   loader/tilemap_native.c
   loader/trail_lights.c
   loader/virtual_capture.c

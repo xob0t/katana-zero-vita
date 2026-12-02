@@ -5,7 +5,7 @@ hand. `tests/test_exp_flags.py` fails when it is out of date. What each switch d
 [DEVELOPING.md](DEVELOPING.md#feature-map) (every switch must be named there) and the owning file's header
 comment. Kinds are guessed from the name.
 
-373 switches.
+378 switches.
 
 | Switch | Owner | Also read in | Kind |
 |---|---|---|---|
@@ -339,6 +339,11 @@ comment. Kinds are guessed from the name.
 | `exp_smokewobbleverify` | `smokedraw_native.c` |  | verify |
 | `exp_sobufmalloc` | `main.c` |  | other |
 | `exp_spikes` | `main.c` |  | other |
+| `exp_spritedraw0` | `spritedraw_native.c` |  | off-switch |
+| `exp_spritedrawab` | `spritedraw_native.c` |  | A/B |
+| `exp_spritedrawfault` | `spritedraw_native.c` |  | negative control |
+| `exp_spritedrawprof` | `spritedraw_native.c` |  | profiling |
+| `exp_spritedrawverify` | `spritedraw_native.c` |  | verify |
 | `exp_swayab` | `katana.c` |  | A/B |
 | `exp_texdrain0` | `katana_display.c` |  | off-switch |
 | `exp_texflush0` | `katana_display.c` |  | off-switch |

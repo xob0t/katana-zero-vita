@@ -1511,6 +1511,8 @@ static void patch_performance() {
 	combat30_install(table);
 	extern void anim_native_install(void);
 	anim_native_install();
+	extern void spritedraw_native_install(void);
+	spritedraw_native_install();
 	options_menu_install(table);
 	extern void glow_rest_install(gml_func_entry *table);
 	glow_rest_install(table);
