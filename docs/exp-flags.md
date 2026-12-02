@@ -5,7 +5,7 @@ hand. `tests/test_exp_flags.py` fails when it is out of date. What each switch d
 [DEVELOPING.md](DEVELOPING.md#feature-map) (every switch must be named there) and the owning file's header
 comment. Kinds are guessed from the name.
 
-359 switches.
+364 switches.
 
 | Switch | Owner | Also read in | Kind |
 |---|---|---|---|
@@ -315,6 +315,11 @@ comment. Kinds are guessed from the name.
 | `exp_smokerecordab` | `fx_rate.c` |  | A/B |
 | `exp_smokerecordverify` | `fx_rate.c` |  | verify |
 | `exp_smokerecordverifyfault` | `fx_rate.c` |  | negative control |
+| `exp_smokestep0` | `smokestep_native.c` |  | off-switch |
+| `exp_smokestepab` | `smokestep_native.c` |  | A/B |
+| `exp_smokestepfault` | `smokestep_native.c` |  | negative control |
+| `exp_smokestepprof` | `smokestep_native.c` |  | profiling |
+| `exp_smokestepverify` | `smokestep_native.c` |  | verify |
 | `exp_smoketreecheck` | `smokedraw_native.c` |  | verify |
 | `exp_smokeverify` | `smokedraw_native.c` |  | verify |
 | `exp_smokeverifyfault1` | `smokedraw_native.c` |  | negative control |

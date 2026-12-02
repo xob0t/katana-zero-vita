@@ -54,7 +54,7 @@ static builtin_var_fn gv_speed, sv_speed, gv_image_speed, sv_image_speed, gv_x, 
 static event_func orig_smoke_step, orig_corpsefire_step;
 
 // animation_code repeat request (fx_animation_code): times, and the real fr to run it with
-static int fx_anim_repeat;
+int fx_anim_repeat;
 static double fx_anim_fr;
 static gml_script_fn orig_animation_code;
 int fx_animation_code_hooked; // combat30.c uses this entry hook on animation_code instead of its own

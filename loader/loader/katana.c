@@ -773,6 +773,9 @@ void katana_late_install(void) {
 	// zero-alloc fast path for empty/single-instance with-loops, and bitmask slab pool for multi-instance loops.
 	extern void with_native_install(void);
 	with_native_install();
+	// Exact native obj_smokecloud Step_0 (smokestep_native.c, composes behind fx_rate.c).
+	extern void smokestep_native_install(void);
+	smokestep_native_install();
 	// Runner per-instance fast paths (runner_fast.c, exact): event dispatch through cached CEvents, instance movement
 	// and animation. exp_runnerfast0 / exp_rfdispatch0 / exp_rfmove0 / exp_rfanim0: off.
 	extern void runner_fast_install(void);
