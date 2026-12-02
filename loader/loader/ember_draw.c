@@ -156,6 +156,8 @@ static uint32_t *create_counter, *change_array, *activation_array; // the arrays
 static const int *room_maxid;
 unsigned ember_draw_cached_loops, ember_draw_recorded_loops;
 uint32_t ember_draw_set_gen; // instances (de)activated or changed into another object (hooks below)
+int ember_change_hook_ready;
+void (*ember_change_notify)(void *inst);
 static uint32_t draw_epoch;  // obj_drawactors Draw entries and exits
 static int draw_depth;
 
@@ -197,7 +199,11 @@ static void ABI hook_set_deactivated(void *inst, int deactivated) {
 }
 static void ABI hook_change_index(void *inst, int index) {
 	ember_draw_set_gen++;
+	if (ember_change_notify)
+		ember_change_notify(inst);
 	orig_change_index(inst, index);
+	if (ember_change_notify)
+		ember_change_notify(inst);
 }
 
 // The patched loop in progress (NULL: none). A loop on any other iterator meanwhile is nested in it (reached from an
@@ -482,9 +488,11 @@ int ember_draw_install(gml_func_entry *table) {
 		if ((orig_activate = (inst_fn)entry_hook(act, hook_activate)) &&
 				(orig_deactivate = (inst_fn)entry_hook(deact, hook_deactivate)) &&
 				(orig_set_deactivated = (inst_int_fn)entry_hook(set_deact, hook_set_deactivated)) &&
-				(orig_change_index = (inst_int_fn)entry_hook(change, hook_change_index)) &&
-				(orig_drawactors_draw = gml_replace(table, "gml_Object_obj_drawactors_Draw_0", drawactors_draw)))
-			cache_ok = 1;
+				(orig_change_index = (inst_int_fn)entry_hook(change, hook_change_index))) {
+			ember_change_hook_ready = 1;
+			if ((orig_drawactors_draw = gml_replace(table, "gml_Object_obj_drawactors_Draw_0", drawactors_draw)))
+				cache_ok = 1;
+		}
 	}
 	if (debugMode) {
 		verify = exp_flag("emberdrawverify");

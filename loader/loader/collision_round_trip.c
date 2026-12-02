@@ -77,6 +77,8 @@ typedef const char *AAPCS (*name_fn)(int obj);
 
 int collision_round_trip = 1; // collisionRoundTrip (yyl.cfg)
 int crt_ab, crt_ab_off, crt_prof, crt_stat, crt_verify;
+void (*crt_block_notify)(void *tree, void *inst);
+int crt_block_notify_ready;
 static int crt_fault, crt_research, installed;
 unsigned crt_updates, crt_noop, crt_skipped, crt_drain_us, crt_drains, crt_drained;
 
@@ -265,6 +267,8 @@ void crt_insert(void *tree, const void *branch, int level) {
 	r->tree = tree;
 	r->epoch = epoch;
 	r->r = b->r;
+	if (crt_block_notify && !in_remove)
+		crt_block_notify(tree, b->data);
 	// external leaf insert (not CollisionUpdate's, not RemoveRect's orphan reinsertion): mirror on the shadow
 	if (crt_verify && !in_update && !in_remove)
 		shadow_insert(tree, b);
@@ -275,8 +279,11 @@ void crt_remove_rect_leave(void) { in_remove--; }
 unsigned crt_ctors;
 static void *AAPCS tree_ctor(void *tree, int nodes) {
 	epoch++;
-	if (!in_shadow_op)
+	if (!in_shadow_op) {
 		crt_ctors++;
+		if (crt_block_notify)
+			crt_block_notify(tree, NULL);
+	}
 	void *r = original_ctor(tree, nodes);
 	if (crt_verify && !in_shadow_op) {
 		int slot = -1;
@@ -917,6 +924,7 @@ int crt_install(uintptr_t runner_bias, void *insert_original) {
 			crt_verify = 0;
 		debugPrintf("collision round trips: verify %s\n", crt_verify ? "on" : "NOT available");
 	}
+	crt_block_notify_ready = 1;
 	installed = 1;
 	return 1;
 }

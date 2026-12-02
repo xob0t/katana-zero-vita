@@ -1380,9 +1380,10 @@ static void patch_performance() {
 			mc_off ? " (off: exp_movecontact0)" : "");
 	}
 	// place_meeting / instance_place natively (place_native.c, exact): Command_InstancePlace computes the probe box
-	// without moving the caller (one CollisionMarkDirty instead of two SetPositions) and walks the runner's R-tree with
-	// a native candidate test (filters, cached IsDecendentOf, Collision_Instance for rectangle masks).
-	// exp_placenative0 off, exp_placecmd0 keeps only the candidate test.
+	// without moving the caller (one CollisionMarkDirty instead of two SetPositions), short-circuits empty selectors
+	// via a cached object table, indexes static obj_block leaves in a uniform grid (invalidated by crt_block_notify
+	// and CollisionRemove), and walks the R-tree iteratively with an inlined native candidate test.
+	// exp_placenative0 off, exp_placecmd0 keeps only the candidate test, exp_placeblock0 disables the block grid.
 	{
 		extern void place_native_install(void);
 		place_native_install();
