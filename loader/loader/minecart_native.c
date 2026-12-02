@@ -67,7 +67,14 @@ static draw_fn draw_sprite;
 static script_fn original_rail, original_bottom, inside;
 #ifndef RAIL_TEST
 static const uint8_t *id2inst;
-static int fast_inside_ok;
+static int fast_inside_ok, minecart_verify;
+unsigned minecart_verify_ok, minecart_verify_mismatch;
+unsigned minecart_verify_node, minecart_verify_inside, minecart_verify_dist, minecart_verify_angle;
+static int d64_eq(double a, double b) {
+    uint64_t ba, bb;
+    memcpy(&ba, &a, 8); memcpy(&bb, &b, 8);
+    return ba == bb;
+}
 #endif
 static int installed;
 unsigned minecart_rail_native_hits, minecart_rail_native_bottom_hits, minecart_rail_native_fallbacks;
@@ -270,6 +277,15 @@ static RV *rail_draw_core(void *self, void *other, RV *result, const View *v,
     double angle = direction((float)x0, (float)y0, (float)x1, (float)y1);
     trace.line = 14;
     double distance = point_dist_f32((float)x0, (float)y0, (float)x1, (float)y1);
+#ifndef RAIL_TEST
+    if (minecart_verify) {
+        RV c[4] = {real(x0), real(y0), real(x1), real(y1)}, ref = real(0);
+        builtin(DISTANCE, &ref, self, other, 4, c);
+        ++minecart_verify_dist;
+        if (d64_eq(distance, ref.value)) ++minecart_verify_ok;
+        else ++minecart_verify_mismatch;
+    }
+#endif
     RV saved_x = real(scalar(self, 0xb8)), saved_y = real(scalar(self, 0xbc));
     double dx = length_x(12, (float)angle), dy = length_y(12, (float)angle);
     int horizontal = cmp_real(angle, 0.0, eps) == 0;
@@ -285,8 +301,10 @@ static RV *rail_draw_core(void *self, void *other, RV *result, const View *v,
         cb_lx = (double)length_x(1.0f, (float)(cb_dir + 90.0));
         cb_ly = (double)length_y(1.0f, (float)(cb_dir + 90.0));
     }
+#ifndef RAIL_TEST
     int moved_x = 0, moved_y = 0;
     RV last_x = saved_x, last_y = saved_y;
+#endif
     for (;;) {
         trace.line = 20;
         if (cmp_real(travelled, distance, eps) >= 0) break;
@@ -370,6 +388,14 @@ static RV *bottom_draw_core(void *self, void *other, RV *result, const View *v,
 #ifndef RAIL_TEST
         if (fast_inside_ok) {
             acc = inside_point_150(v, arrays[0][i].value, arrays[1][i].value, eps);
+            if (minecart_verify) {
+                RV points[3] = {arrays[0][i], arrays[1][i], real(150)}, accepted = real(0);
+                RV *pointers[3] = {points, points + 1, points + 2};
+                inside(self, other, &accepted, 3, pointers);
+                ++minecart_verify_inside;
+                if (acc == (accepted.value != 0)) ++minecart_verify_ok;
+                else ++minecart_verify_mismatch;
+            }
         } else
 #endif
         {
@@ -384,6 +410,15 @@ static RV *bottom_draw_core(void *self, void *other, RV *result, const View *v,
         int low = cmp_real(arrays[2][i].value, 90.0, eps) < 0;
         trace.line = clipped ? (low ? 15 : 19) : (low ? 26 : 30);
         double diff = angle_diff_0((float)arrays[2][i].value);
+#ifndef RAIL_TEST
+        if (minecart_verify) {
+            RV pair[2] = {arrays[2][i], real(0)}, ref = real(0);
+            builtin(ANGLEDIFF, &ref, self, other, 2, pair);
+            ++minecart_verify_angle;
+            if (d64_eq(diff, ref.value)) ++minecart_verify_ok;
+            else ++minecart_verify_mismatch;
+        }
+#endif
         RV quotient = real(fabs(diff) / 13.0);
         builtin(FLOOR, &f, self, other, 1, &quotient);
         double frame = clamp(4 - f.value, 0, 4);
@@ -435,16 +470,26 @@ static void *node_instance(const RV *ref) {
     int id = (int)word(ref, 0);
 #ifndef RAIL_TEST
     if (id2inst) {
+        void *res = NULL;
         const uint8_t *buckets = (const uint8_t *)(uintptr_t)word(id2inst, 0);
-        if (!buckets) return NULL;
-        uint32_t mask = word(id2inst, 4);
-        const uint8_t *entry = (const uint8_t *)(uintptr_t)word(buckets, (size_t)((uint32_t)id & mask) * 8u);
-        while (entry) {
-            if ((int)word(entry, 8) == id)
-                return (void *)(uintptr_t)word(entry, 12);
-            entry = (const uint8_t *)(uintptr_t)word(entry, 4);
+        if (buckets) {
+            uint32_t mask = word(id2inst, 4);
+            const uint8_t *entry = (const uint8_t *)(uintptr_t)word(buckets, (size_t)((uint32_t)id & mask) * 8u);
+            while (entry) {
+                if ((int)word(entry, 8) == id) {
+                    res = (void *)(uintptr_t)word(entry, 12);
+                    break;
+                }
+                entry = (const uint8_t *)(uintptr_t)word(entry, 4);
+            }
         }
-        return NULL;
+        if (minecart_verify) {
+            void *ref = find_instance(id);
+            ++minecart_verify_node;
+            if (res == ref) ++minecart_verify_ok;
+            else ++minecart_verify_mismatch;
+        }
+        return res;
     }
 #endif
     return find_instance(id);
@@ -516,8 +561,18 @@ static int master_admit(void *self, RV **state, int *count, MasterCtx *ctx) {
 static int accepted_point(void *self, void *other, const View *v, double x, double y, double eps) {
     ++minecart_native_visibility_calls;
 #ifndef RAIL_TEST
-    if (fast_inside_ok)
-        return inside_point_150(v, x, y, eps);
+    if (fast_inside_ok) {
+        int acc = inside_point_150(v, x, y, eps);
+        if (minecart_verify) {
+            RV args[3] = {real(x), real(y), real(150)}, out = real(0);
+            RV *p[3] = {args, args + 1, args + 2};
+            inside(self, other, &out, 3, p);
+            ++minecart_verify_inside;
+            if (acc == (int)to_bool(&out)) ++minecart_verify_ok;
+            else ++minecart_verify_mismatch;
+        }
+        return acc;
+    }
 #endif
     (void)v; (void)eps;
     RV args[3] = {real(x), real(y), real(150)}, out = real(0);
@@ -659,9 +714,12 @@ int minecart_native_install(void *(*rx_alloc)(size_t)) {
 #ifndef RAIL_TEST
     {
         extern int vis_verify, vis_timing, vis_ab;
+        extern int visibility_point_installed(void);
+        extern int exp_flag(const char *name);
         id2inst = (const uint8_t *)so_symbol(&yoyoloader_mod, "_ZN9CInstance14ms_ID2InstanceE");
+        minecart_verify = exp_flag("minecartverify");
         fast_inside_ok = ((uintptr_t)inside - 0x03145a98 == rail - 0x01934824) &&
-                         !vis_verify && !vis_timing && !vis_ab;
+                         visibility_point_installed() && !vis_verify && !vis_timing && !vis_ab;
     }
 #endif
     void *rx = rx_alloc(64);

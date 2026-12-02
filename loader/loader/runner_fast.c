@@ -9,7 +9,9 @@
  *    hash -> Perform_Event_Object_ASync -> CObjectGM::GetEventRecursive (a hashed probe of the object's event map)
  *    -> CEvent::Execute -> Code_Execute -> ExecuteIt -> the compiled event. The hot call sites (HandleStep's loop,
  *    DrawLayerInstanceElement, ExecuteDrawEvent's two instance paths, HandleInstanceMovement's path end, Instance_Animate's
- *    animation end) are redirected through veneers to fast_perform, which keeps Perform_Event's checks, takes the
+ *    animation end, plus YYGML_event_user's tail call at 0xdfe968, F_EventUser at 0xdfe99c, and YYGML_event_perform at
+ *    0xdfe8d0) are redirected through veneers to fast_perform, and YYGML_event_inherited (0xdfe758) is entry-hooked with
+ *    an O(1) parent_cache[OBJ_TABLE_MAX] -> fast_perform_index. fast_perform keeps Perform_Event's checks, takes the
  *    CEvent from a cache keyed on (object_index, type, number) and runs ASync's and CEvent::Execute's bookkeeping
  *    inline (event depth counter at 0x4e5f520 with its limit of 32, Current_Object/Type/Number saved, set and restored,
  *    Argument_Relative cleared and restored, Code_Error_Occured cleared) before it calls the compiled event the way

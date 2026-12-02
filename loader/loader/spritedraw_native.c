@@ -73,6 +73,19 @@ static const float *g_gr_depth;
 static const uint32_t *g_world_mat_u32;
 static const uint8_t *g_frustum_dirty;
 static const float *const *g_view_frustum;
+static void **g_dbg_csol;
+static uintptr_t addr_cs_draw;
+
+static void log_draw_error(void *self) {
+	if (!g_dbg_csol || !*g_dbg_csol)
+		return;
+	void *csol = *g_dbg_csol;
+	const char *name;
+	memcpy(&name, (const uint8_t *)self + 0x28, 4);
+	typedef void ABI (*csol_printf_fn)(void *, const char *, const char *);
+	void *const *vt = *(void *const *const *)csol;
+	((csol_printf_fn)vt[3])(csol, "Error attempting to draw sprite %s\n", name);
+}
 
 static int installed, verify_on, fault_on, ab_on, ab_off, prof_on;
 static unsigned sd_nat, sd_cull, sd_fb;
@@ -459,7 +472,7 @@ static void ABI sprite_draw_hook(void *self, float subimg, float x, float y,
 	if (rc == 1) {
 		sd_nat++;
 		if (!fn_gr_tex_draw(a.tpe, a.ox, a.oy, a.x, a.y, a.xscale, a.yscale, a.rot_rad, a.col, a.alpha))
-			orig_sprite_draw(self, subimg, x, y, xscale, yscale, rot, col, alpha);
+			log_draw_error(self);
 	} else if (rc == 0) {
 		sd_cull++;
 	} else {
@@ -503,7 +516,7 @@ static void ABI sprite_draw_inst_hook(void *self, void *inst) {
 	if (rc == 1) {
 		sd_inst_nat++;
 		if (!fn_gr_tex_draw(a.tpe, a.ox, a.oy, a.x, a.y, a.xscale, a.yscale, a.rot_rad, a.col, a.alpha))
-			orig_sprite_draw_inst(self, inst);
+			log_draw_error(self);
 	} else if (rc == 0) {
 		sd_inst_cull++;
 	} else {
@@ -547,7 +560,7 @@ static void ABI sprite_draw_simple_hook(void *self, float subimg, float x, float
 	if (rc == 1) {
 		sd_simp_nat++;
 		if (!fn_gr_tex_simple(a.tpe, a.dx, a.dy))
-			orig_sprite_draw_simple(self, subimg, x, y);
+			log_draw_error(self);
 	} else if (rc == 0) {
 		sd_simp_cull++;
 	} else {
@@ -591,7 +604,7 @@ static void ABI sprite_draw_simple_inst_hook(void *self, void *inst) {
 	if (rc == 1) {
 		sd_simp_nat++;
 		if (!fn_gr_tex_simple(a.tpe, a.dx, a.dy))
-			orig_sprite_draw_simple_inst(self, inst);
+			log_draw_error(self);
 	} else if (rc == 0) {
 		sd_simp_cull++;
 	} else {
@@ -626,6 +639,7 @@ void spritedraw_native_install(void) {
 	const float *matrices = (const float *)so_symbol(&yoyoloader_mod, "m_CurrentMatrix");
 	g_frustum_dirty = (const uint8_t *)so_symbol(&yoyoloader_mod, "_ZN8Graphics18m_ViewFrustumDirtyE");
 	g_view_frustum = (const float *const *)so_symbol(&yoyoloader_mod, "_ZN8Graphics13m_ViewFrustumE");
+	g_dbg_csol = (void **)so_symbol(&yoyoloader_mod, "dbg_csol");
 	if (!cs_draw || !tex_draw || !get_frustum || !g_profile || !g_ignore_cull ||
 	    !g_gr_depth || !matrices || !g_frustum_dirty || !g_view_frustum) {
 		debugPrintf("native CSprite::Draw: NOT installed (missing symbols)\n");
@@ -682,9 +696,15 @@ void spritedraw_native_install(void) {
 		if (orig_sprite_draw_simple_inst) n_hooked++;
 	}
 
+	addr_cs_draw = cs_draw;
 	installed = 1;
 	debugPrintf("native CSprite::Draw: installed (%d/4 entry points%s%s)\n",
 		n_hooked, verify_on ? ", verify" : "", fault_on ? ", fault" : "");
+}
+
+int spritedraw_known_hook(uintptr_t addr, uint32_t w0, uint32_t w1) {
+	return installed && w0 == 0xe51ff004u && addr == addr_cs_draw &&
+	       w1 == (uint32_t)(uintptr_t)sprite_draw_hook;
 }
 
 void spritedraw_native_report(int frames) {

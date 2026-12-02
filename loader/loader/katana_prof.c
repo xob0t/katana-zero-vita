@@ -446,10 +446,16 @@ void katana_prof_report(int frames) {
 			debugPrintf("[LETTER] reject at letter_native.c:%u x%u\n", letter_native_reject_line[i], letter_native_reject_count[i]);
 		extern unsigned minecart_native_hits, minecart_native_fallbacks, minecart_native_fastline_hits, minecart_native_fastline_fallbacks;
 		extern unsigned minecart_rail_native_hits, minecart_rail_native_fallbacks, minecart_native_reject_line[64], minecart_native_reject_count[64];
+		extern unsigned minecart_verify_ok, minecart_verify_mismatch;
+		extern unsigned minecart_verify_node, minecart_verify_inside, minecart_verify_dist, minecart_verify_angle;
 		if (minecart_native_hits || minecart_native_fallbacks)
 			debugPrintf("[MINECART] master %u/%u fastline %u/%u rail %u/%u (native/fallback)\n", minecart_native_hits,
 				minecart_native_fallbacks, minecart_native_fastline_hits, minecart_native_fastline_fallbacks,
 				minecart_rail_native_hits, minecart_rail_native_fallbacks);
+		if (minecart_verify_ok || minecart_verify_mismatch)
+			debugPrintf("[MINECART] verify: ok %u mismatch %u (node %u inside %u dist %u angle %u)\n",
+				minecart_verify_ok, minecart_verify_mismatch, minecart_verify_node,
+				minecart_verify_inside, minecart_verify_dist, minecart_verify_angle);
 		for (int i = 0; i < 64 && minecart_native_reject_line[i]; i++)
 			debugPrintf("[MINECART] reject at minecart_native.c:%u x%u\n", minecart_native_reject_line[i], minecart_native_reject_count[i]);
 		extern unsigned dossier_circle_fast, dossier_circle_slow, dossier_spawner_fast, dossier_spawner_slow;

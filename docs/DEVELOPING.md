@@ -145,7 +145,7 @@ Files are in `loader/loader/`. "Exact" means bit-identical game state and draws,
 | Psychiatrist fight: obj_psychboss_ground Draw native | `psych_ground.c` | none | `exp_psychground0` (read in `psych_fix.c`) | `exp_psychgroundverify`, `exp_psychgroundfault` (negative control, holds 1 or 2) | Exact native |
 | Psychiatrist fight: obj_rosepetal Draw native, one petal in N drawn | `psych_petal.c` | `psychPetals` | `exp_psychpetal0` (read in `psych_fix.c`) | `exp_psychpetalverify`, `exp_psychpetalfault` (negative control) | Exact native; petals visible |
 | Pure Draw natives: `obj_spaceoscillator` Draw, `obj_lighttunnel` Draw, five non-surface enemy user event 15s (`obj_enemy_meele`/`grunt`/`machinegun`/`sci`/`shieldcop`), and `draw_enemy_icons` | `draw_extras_native.c` | none | `exp_drawextras0` | `exp_drawextrasverify`, `exp_drawextrasfault` (negative control), `exp_drawextrasab` | Exact native |
-| Minecart master and rails | `minecart_native.c` | none | `exp_minecartnative0` | | Exact native |
+| Minecart master and rails | `minecart_native.c` | none | `exp_minecartnative0` | `exp_minecartverify` | Exact native |
 | Flashlight mask culling | `flash_mask.c` | none | `exp_flashmask0` | | Exact native |
 | Mansion flashlights: obj_flashlightmaster user event 2 | `flashlight_native.c` | none | `exp_flashlightnative0` | `exp_flashlightverify`, `exp_flashlightfault` (negative control), `exp_flashlightflags` (prints flag differences), `exp_flashlightab`, `exp_flashlightprof` | Exact native |
 | `move_contact_solid` (Dragon dash aim) | `move_contact_native.c` | none | `exp_movecontact0` | `exp_mcverify`, `exp_mcdiff`, `exp_mcdiffbreak`, `exp_mcab`, `exp_mcprof` | Exact native |

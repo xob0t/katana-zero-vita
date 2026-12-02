@@ -101,11 +101,11 @@ static inline RV *hash_peek(const void *entries, uint32_t mask, int32_t var_id) 
 }
 
 static inline int is_real(const RV *v) {
-	return (v->kind & 0xffffffu) == 0u;
+	/* Raw kind == 0 matches YYRValue::operator+=(int) (0xbae4b4), which switches on raw kind. */
+	return v->kind == 0u;
 }
 static inline int is_bool_or_real(const RV *v) {
-	uint32_t k = v->kind & 0xffffffu;
-	return k == 0u || k == 13u;
+	return v->kind == 0u || v->kind == 13u;
 }
 static inline int cmp_real(double a, double b, double eps) {
 	double d = a - b;
@@ -124,6 +124,9 @@ static int admit_and_load(void *self, void *result, RV **v, double *out_fr, doub
 		return 0;
 	void *gobj = *g_global_obj;
 	if (!gobj)
+		return 0;
+	const void *gvt = rd_ptr(gobj, 0);
+	if (!gvt || (uintptr_t)rd_ptr(gvt, 8) != std_get_fn)
 		return 0;
 	const void *ght = rd_ptr(gobj, 0x24);
 	if (!ght)
@@ -169,6 +172,9 @@ static int admit_and_load(void *self, void *result, RV **v, double *out_fr, doub
 static void run_native(RV **v, RV *res, double fr, double af) {
 	double eps = *g_epsilon;
 	static const uint64_t k1e6_bits = 0x3eb0c6f7a0b5ed8dull; // 0.000001
+	/* The compiled script copies animation_finished from a stack temporary whose flags word is
+	 * never initialized (sp+16 at 0x15337cc / 0x1533bc4), so its original flags are indeterminate
+	 * stack residue. Writing flags=0 is clean and deterministic; kind and value match bit-for-bit. */
 	v[V_FIN]->v.d = 0.0;
 	v[V_FIN]->flags = 0;
 	v[V_FIN]->kind = 13u;
