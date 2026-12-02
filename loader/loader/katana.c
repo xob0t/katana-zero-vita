@@ -1150,7 +1150,7 @@ static void patch_performance() {
 	// touchControls=0: the game starts in its gamepad mode, so prompts show buttons at once (gamepad_prompts.c)
 	extern void gamepad_prompts_install(gml_func_entry *table);
 	gamepad_prompts_install(table);
-	// RESTART FX, BLOOM FX, REWIND FX, SHADERS and BLOOD SPRAY off by default; a saved GRAPHICS choice is kept
+	// RESTART FX, BLOOM FX, REWIND FX and SHADERS off by default (BLOOD SPRAY on); a saved GRAPHICS choice is kept
 	// (option_defaults.c). bloomDefault=1 etc.: the game's default (on).
 	extern void option_defaults_install(gml_func_entry *table);
 	option_defaults_install(table);
@@ -1161,6 +1161,7 @@ static void patch_performance() {
 	katana_menu_install(table);
 
 	katana_display_install();
+	appsurf_shader_gui_install(table);
 	var_replay_enabled = (int *)so_symbol(&yoyoloader_mod, "g_VAR_replay_enabled");
 	extern int replays;
 	if (!replays && var_replay_enabled && global_obj_ptr &&
@@ -1487,6 +1488,13 @@ static void patch_performance() {
 	timer_slowmo_install(); // and the TIMER & SLOW-MO row this
 	extern void fx_rate_install(gml_func_entry *table);
 	fx_rate_install(table);
+	// Native compact replay engine (replay_native.c): after fx_rate_install so native smoke recording
+	// replaces fx_rate's obj_smokecloud Step_1 wrapper when replays=1. replays=0 disables replays;
+	// replays=2 or exp_replaynative0 keeps the game's original GML replay.
+	if (replays == 1) {
+		extern int replay_native_install(gml_func_entry *table);
+		replay_native_install(table);
+	}
 	// 30 FPS IN COMBAT (combat30.c): after enemy_half_rate_install (scripted sequences), pc_rules (obj_master wrapper)
 	// and fx_rate_install (its animation_code hook); before options_menu_install, which adds its GRAPHICS row
 	extern void combat30_install(gml_func_entry *table);

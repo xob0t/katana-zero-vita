@@ -53,6 +53,7 @@ TEST_BUILDS = [
     ("PARTICLE_NATIVE_TEST", "particle_native.c", []),
     ("RAIL_TEST", "minecart_native.c", []),
     ("RECOLOR_LIGHTS_TEST", "recolor_lights.c", ["-DBUG(n)=0"]),  # the harness defines BUG(n), its fault injection
+    ("REPLAY_NATIVE_TEST", "replay_native.c", []),
     ("ROPE_STUB", "rope_fast.c", []),
     ("SMOKEDRAW_TEST", "smokedraw_native.c", []),
     ("VIRTUAL_CAPTURE_TEST", "virtual_capture.c", []),

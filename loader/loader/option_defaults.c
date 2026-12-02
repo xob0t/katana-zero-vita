@@ -1,6 +1,7 @@
 /*
- * option_defaults.c: five GRAPHICS options are off by default. Each can be turned on in the menu, and the choice is
- * saved and kept as before. A yyl.cfg key per option set to 1 keeps the game's default (on):
+ * option_defaults.c: four GRAPHICS options are off by default (RESTART FX, BLOOM FX, REWIND FX, SHADERS); BLOOD SPRAY
+ * keeps the game's default (on) unless bloodSprayDefault=0. Each can be toggled in the menu, and the choice is saved
+ * and kept as before. A yyl.cfg key per option set to 1 keeps the game's default (on), 0 defaults it to off:
  *
  *   row          global                 yyl.cfg              what it draws (APK 1.1.10)
  *   RESTART FX   global.restart_shader  restartFxDefault=1   wave distortion of the restart transition (obj_blink and
@@ -8,14 +9,15 @@
  *   BLOOM FX     global.bloom_shader    bloomDefault=1       bloom pass (obj_zoomblur Draw_64 L63, needs SHADERS on)
  *   REWIND FX    global.rewind_shader   rewindFxDefault=1    wave distortion of the death rewind (obj_rewind Draw_64,
  *                                                            needs SHADERS on; off: obj_rewind destroys itself). The
- *                                                            port skips the rewind unless replays=1: nothing to draw.
+ *                                                            port skips the rewind when replays=0: nothing to draw.
  *   SHADERS      global.shaders         shadersDefault=1     the shader passes above and the end-of-level replay's
  *                                                            (obj_replay Draw_64). Its other readers are option menus
  *                                                            and a toggle in obj_gamepaused Step_1 (L54); rim
  *                                                            shading, recolouring, lights, smoke and the pause
  *                                                            picture (crt_native.c, pause_stack.c) don't read it.
  *   BLOOD SPRAY  global.show_blood      bloodSprayDefault=1  blood drops and blood decals (obj_blood, drawactors_bgfg,
- *                                                            the replay's blood); blood_drops.c skips hidden drops
+ *                                                            the replay's blood; on by default); blood_drops.c skips
+ *                                                            hidden drops when turned off
  *
  * The game's defaults are on: obj_init Create sets all five to true among the other defaults (L450-L479) and then
  * runs its user event 0 (event_user(0) at line 592), which reads KatanaOptions.zero through load_options.
@@ -47,8 +49,8 @@
 
 #include "katana_internal.h"
 
-// yyl.cfg: 1 keeps the game's default (on) for that option
-int bloom_default = 0, restart_fx_default = 0, rewind_fx_default = 0, shaders_default = 0, blood_spray_default = 0;
+// yyl.cfg: 1 keeps the game's default (on) for that option; 0 defaults it to off
+int bloom_default = 0, restart_fx_default = 0, rewind_fx_default = 0, shaders_default = 0, blood_spray_default = 1;
 
 enum { OPT_RESTART, OPT_BLOOM, OPT_REWIND, OPT_SHADERS, OPT_BLOOD, N_OPT };
 static struct {

@@ -114,7 +114,7 @@ int uncached_mem = 0;
 int double_buffering = 0;
 int frame_skip_ignored; // yyl.cfg still sets frameSkip (frame skipping was removed)
 int fps_mode_ignored; // yyl.cfg still sets fpsMode/fps30 (removed)
-int replays = 0; // replays=1 in yyl.cfg: leave replay recording to the game's own option
+int replays = 1; // replays=1 native compact replay (default), 0 off, 2 the game's original GML replay
 int rain_level = 1; // rain=1 cheap rain drawn by the loader (default), 0 none, 2 the game's rain
 int rope_lights = 0; // ropeLights=1: clotheslines keep their light tint (costs ~7 fps near them)
 int screen_w = 960, screen_h = 544;
@@ -262,7 +262,7 @@ void loadConfig(const char *game) {
 			// enemyHalfRate: 1 enemy AI every other tick at 60 fps (default), 0 every tick (the ENEMY AI menu overrides it)
 			else if (strcmp("enemyHalfRate", buffer) == 0) { extern int enemy_half_rate; enemy_half_rate = value ? 1 : 0; }
 			else if (strcmp("stickDeadzone", buffer) == 0) { extern double stick_deadzone; stick_deadzone = (value < 0 ? 0 : value > 90 ? 90 : value) / 100.0; }
-			else if (strcmp("replays", buffer) == 0) replays = value;
+			else if (strcmp("replays", buffer) == 0 && value >= 0 && value <= 2) replays = value;
 			// asyncSave: 1 checkpoints and options are written by a background thread (default), 0 on the game thread
 			else if (strcmp("asyncSave", buffer) == 0) { extern int asyncsave_cfg; asyncsave_cfg = value; }
 			else if (strcmp("rain", buffer) == 0 && value >= 0 && value <= 2) rain_level = value;

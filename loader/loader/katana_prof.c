@@ -1008,6 +1008,8 @@ void katana_prof_report(int frames) {
 	meeting_native_report(frames);
 	extern void option_defaults_report(int frames);
 	option_defaults_report(frames);
+	extern void replay_native_report(int frames);
+	replay_native_report(frames);
 	static int builtins_hooked = 0;
 	if (!builtins_hooked) {
 		builtins_hooked = 1;
