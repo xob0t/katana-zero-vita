@@ -41,6 +41,9 @@ SHARED = {
     "lettertime": ("letter_glyph.c", {"katana.c", "letter_glyph.c"}),
     # one switch times both halves of the recolor work
     "recolorlightsprof": ("recolor_lights.c", {"particle_lights.c", "recolor_lights.c"}),
+    # verify hooks share runner entries; other modules yield when these verify modes are active
+    "particlelightsverify": ("particle_lights.c", {"light_array_native.c", "particle_lights.c"}),
+    "hzlaserdrawverify": ("hazard_native.c", {"hazard_native.c", "light_array_native.c"}),
 }
 
 

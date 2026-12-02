@@ -5,7 +5,7 @@ hand. `tests/test_exp_flags.py` fails when it is out of date. What each switch d
 [DEVELOPING.md](DEVELOPING.md#feature-map) (every switch must be named there) and the owning file's header
 comment. Kinds are guessed from the name.
 
-333 switches.
+337 switches.
 
 | Switch | Owner | Also read in | Kind |
 |---|---|---|---|
@@ -117,7 +117,7 @@ comment. Kinds are guessed from the name.
 | `exp_hzlaserdrawab` | `hazard_native.c` |  | A/B |
 | `exp_hzlaserdrawfault` | `hazard_native.c` |  | negative control |
 | `exp_hzlaserdrawprof` | `hazard_native.c` |  | profiling |
-| `exp_hzlaserdrawverify` | `hazard_native.c` |  | verify |
+| `exp_hzlaserdrawverify` | `hazard_native.c` | `light_array_native.c` | verify |
 | `exp_hzlaserfault` | `hazard_native.c` |  | negative control |
 | `exp_hzlaserprof` | `hazard_native.c` |  | profiling |
 | `exp_hzlaserverify` | `hazard_native.c` |  | verify |
@@ -168,6 +168,10 @@ comment. Kinds are guessed from the name.
 | `exp_lighting60` | `katana_display.c` |  | other |
 | `exp_lightmapbig` | `katana.c` |  | other |
 | `exp_lightparts` | `katana.c` |  | other |
+| `exp_lightsorted0` | `light_array_native.c` |  | off-switch |
+| `exp_lightsortedab` | `light_array_native.c` |  | A/B |
+| `exp_lightsortedfault` | `light_array_native.c` |  | negative control |
+| `exp_lightsortedverify` | `light_array_native.c` |  | verify |
 | `exp_logformatverify` | `main.c` |  | verify |
 | `exp_mcab` | `move_contact_native.c` |  | A/B |
 | `exp_mcdiff` | `move_contact_native.c` |  | other |
@@ -196,7 +200,7 @@ comment. Kinds are guessed from the name.
 | `exp_parambuf16` | `main.c` |  | other |
 | `exp_particleab` | `particle_native.c` |  | A/B |
 | `exp_particlelights0` | `katana.c` |  | off-switch |
-| `exp_particlelightsverify` | `particle_lights.c` |  | verify |
+| `exp_particlelightsverify` | `particle_lights.c` | `light_array_native.c` | verify |
 | `exp_particlenative0` | `particle_native.c` |  | off-switch |
 | `exp_particleverify` | `particle_native.c` |  | verify |
 | `exp_pausestackab` | `pause_stack.c` |  | A/B |

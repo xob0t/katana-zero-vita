@@ -42,19 +42,58 @@
  * end up (see close_light), without the Other() call and its RValue. Exact, checked by the verify above;
  * exp_lightarrayfastfault (rdist) and exp_lightarrayclosefault (array index) break it on purpose.
  * Where the time went (Vita, a vial's 131 new clouds, ~22 lights and ~9 close ones per call): the with-iterator is a
- * few instructions per light (YYGML_WithIteratorNext), NewWithIterator ~7 us per call; the rest was the per-light body
- * (~2.5 us) and the close-light writes (~3.5 us each through YYGML_Variable_* and Other()). A smoke vial's new clouds
- * each build their list on their first two Draws: ~96 us per call before this, ~55 us with it.
+ * few instructions per light (YYGML_NewWithIterator ~7 us per call); the rest was the per-light body (~2.5 us) and the
+ * close-light writes (~3.5 us each through YYGML_Variable_* and Other()). A smoke vial's new clouds each build their
+ * list on their first two Draws: ~96 us per call before this, ~55 us with it.
+ *
+ * Extended to the two sibling scripts (exp_lightsorted0 turns both off; exp_lightsortedverify compares both against
+ * their originals; exp_lightsortedfault is the negative control; exp_lightsortedab flips both per report window):
+ *
+ * - gml_Script_update_light_array_ext(check_region, radius_mult) (APK 1.1.10 @ 0x3384230): identical to
+ *   update_light_array except the radius threshold is radius * argument1 instead of radius * 1.25. Replaced via a
+ *   direct entry_hook (zero code-cave veneers) walking obj_lightsource's m_Instances in exact reverse with-order.
+ *
+ * - gml_Script_update_light_array_sorted(check_region) (APK 1.1.10 @ 0x338573c, called from obj_drawactors:Draw_0):
+ *       close_lights = 0;
+ *       if (instance_exists(obj_lightsource)) {
+ *           with (obj_lightsource) { _px = x; _py = y; }
+ *           while (true) {
+ *               var near = instance_nearest(x, y, obj_lightsource);
+ *               if (near == noone) break;
+ *               var dist = point_distance(x, y, near.x, near.y);
+ *               if (dist < near.radius * 1.25) {
+ *                   if (!argument0 || region == near.region
+ *                       || (near.bypass_regioncheck && collision_line(near.x, near.y, x, y - 32, obj_door, false, false) == noone)) {
+ *                       close_light_array[close_lights] = near.id;
+ *                       close_lights += 1;
+ *                       if (close_lights > 5) break;
+ *                   }
+ *               } else break;
+ *               near.y = -900000;
+ *           }
+ *           with (obj_lightsource) { x = _px; y = _py; }
+ *       }
+ *   The original moves every selected light to y = -900000 and restores all lights at the end (hitting the collision
+ *   tree repeatedly, ~260-320 us/call). The native walks obj_lightsource's instance list directly (g_ObjectHash,
+ *   identical filter flags 0x100003 and float32 squared-distance order as Command_InstanceNearest, strict < tie-break),
+ *   writes _px/_py on every active light, runs the exact selection loop (breaking on first dist >= radius * 1.25 or
+ *   close_lights > 5, calling F_CollisionLine for cross-region bypass lights), and writes close_lights /
+ *   close_light_array without moving any light.
  */
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
 #include <math.h>
+#include <float.h>
 #include <kubridge.h>
 #include <psp2/kernel/processmgr.h>
 
 #include "main.h"
 #include "so_util.h"
+
+extern int debugMode;
+extern void *entry_hook(uintptr_t entry, void *replacement);
+extern uint32_t code_fingerprint(uintptr_t entry, uint32_t size); // fog_skip.c
 
 #define ABI __attribute__((pcs("aapcs")))
 typedef struct { double value; uint32_t flags, kind; } RV;
@@ -73,6 +112,8 @@ typedef RV *ABI (*addeq_fn)(RV *value, int n);
 typedef void ABI (*free_fn)(RV *value);
 typedef void ABI (*push_fn)(void *instance);
 typedef void ABI (*pop_fn)(int n);
+typedef void ABI (*setpos_fn)(void *instance, float x, float y);
+typedef void ABI (*void_fn)(void);
 typedef struct { const char *name; builtin_fn call; int argc; } Function;
 
 static new_fn new_with;
@@ -88,17 +129,24 @@ static addeq_fn add_eq;
 static free_fn release;
 static push_fn push_context;
 static pop_fn pop_context;
+static setpos_fn set_position;
+static void_fn update_tree;
+static uint32_t *s_dirty_list;
 static script_fn original_script;
 static Function **functions, **current_function;
 static const double *epsilon;
 static const void *builtin_variables;
 static const int *builtin_count;
-static uintptr_t xy_get[2];
+static uintptr_t xy_get[2], xy_set[2];
+static void **object_hash;
+static void **run_room;
+static const uint32_t *change_array, *activate_array;
+static int common_resolved;
 static int verify;
 
-enum { REGION, BYPASS, RADIUS, RDIST, CLOSE_LIGHTS, CLOSE_LIGHT_ARRAY, ID, VX, VY, NVARS };
+enum { REGION, BYPASS, RADIUS, RDIST, CLOSE_LIGHTS, CLOSE_LIGHT_ARRAY, ID, VX, VY, PX, PY, NVARS };
 static const char *const var_names[NVARS] = {"g_VAR_region", "g_VAR_bypass_regioncheck", "g_VAR_radius", "g_VAR_rdist",
-	"g_VAR_close_lights", "g_VAR_close_light_array", "g_VAR_id", "g_VAR_x", "g_VAR_y"};
+	"g_VAR_close_lights", "g_VAR_close_light_array", "g_VAR_id", "g_VAR_x", "g_VAR_y", "g_VAR__px", "g_VAR__py"};
 static const int *var_desc[NVARS]; // {name, id}: the runner fills the ids at game start, so read them live
 #define VAR_ID(n) (var_desc[n][1])
 enum { DISTANCE, COLLISION, OTHER, NFUNCS };
@@ -117,6 +165,14 @@ unsigned light_array_reject_line[16], light_array_reject_count[16];
 uint32_t light_array_us, light_array_max_us;
 unsigned light_array_lights;
 
+// State and counters for update_light_array_sorted and update_light_array_ext
+static script_fn orig_ext, orig_sorted;
+static int sorted_verify, sorted_fault, sorted_ab, sorted_ab_off;
+static unsigned sorted_calls, sorted_native_ok, sorted_fallback, sorted_verified, sorted_mismatch;
+static unsigned ext_calls, ext_native_ok, ext_fallback, ext_verified, ext_mismatch;
+static unsigned sorted_reject_line[16], sorted_reject_count[16];
+static uint32_t sorted_us, ext_us;
+
 // The call being run (an entry hook sets it; nested calls restore the outer one)
 static struct { void *self; int argc; RV **args; int ok; } cur;
 
@@ -129,7 +185,17 @@ static int reject(unsigned line) {
 		}
 	return 0;
 }
+static int sorted_reject(unsigned line) {
+	for (int k = 0; k < 16; k++)
+		if (!sorted_reject_line[k] || sorted_reject_line[k] == line) {
+			sorted_reject_line[k] = line;
+			sorted_reject_count[k]++;
+			break;
+		}
+	return 0;
+}
 #define REQUIRE(c) do { if (!(c)) return reject(__LINE__); } while (0)
+#define SREQUIRE(c) do { if (!(c)) return sorted_reject(__LINE__); } while (0)
 
 static uint32_t word(const void *p, size_t o) { uint32_t v; memcpy(&v, (const uint8_t *)p + o, 4); return v; }
 static float scalar(const void *p, size_t o) { float v; memcpy(&v, (const uint8_t *)p + o, 4); return v; }
@@ -544,6 +610,684 @@ static RV *ABI update_entry(void *self, void *other, RV *result, int argc, RV **
 	return r;
 }
 
+// g_ObjectHash lookup (same layout as Command_InstanceNearest / runner_fast.c): buckets of 8 bytes, chained nodes
+// {?, next, key, CObjectGM *}
+static void *object_by_index(int index) {
+	const uint8_t *hash = *(const uint8_t **)object_hash;
+	if (!hash)
+		return NULL;
+	const uint8_t *buckets = (const uint8_t *)(uintptr_t)word(hash, 0);
+	uint32_t mask = word(hash, 4);
+	for (const uint8_t *node = (const uint8_t *)(uintptr_t)word(buckets, 8 * ((uint32_t)index & mask)); node;
+			node = (const uint8_t *)(uintptr_t)word(node, 4))
+		if ((int)word(node, 8) == index)
+			return (void *)(uintptr_t)word(node, 0xc);
+	return NULL;
+}
+
+#define MAX_SORTED_LIGHTS 256
+typedef struct {
+	void *inst;
+	float lx, ly, d2;
+	double radius, region;
+	int bypass;
+	RV *px_slot, *py_slot, *rd_slot;
+} SortedLight;
+
+static inline void write_real_slot(void *owner, RV *slot, int var_idx, double v) {
+	if (!slot)
+		slot = standard_ref(owner, VAR_ID(var_idx));
+	push_inline(owner);
+	if (refcounted(slot))
+		release(slot);
+	slot->value = v;
+	slot->flags = 0;
+	slot->kind = 0;
+	pop_inline();
+}
+
+static int ext_native(void *self, RV *result, int argc, RV **args) {
+	SREQUIRE(fast && get_direct && set_direct && *functions && *run_room && object_hash && *object_hash);
+	SREQUIRE(change_array && activate_array && change_array[2] == 0 && activate_array[2] == 0);
+	SREQUIRE(isfinite(*epsilon) && *epsilon >= 0);
+	for (int n = 0; n < NVARS; n++)
+		SREQUIRE(VAR_ID(n) >= 0);
+	SREQUIRE(fn_desc[COLLISION][1] >= 0 && fn_desc[COLLISION][1] < 16384 &&
+		(*functions)[fn_desc[COLLISION][1]].call == builtins[COLLISION]);
+	for (int i = 0; i < 2; i++)
+		SREQUIRE(*builtin_count > 0 && (uint32_t)VAR_ID(VX + i) < (uint32_t)*builtin_count &&
+			word(builtin_variables, 16 * VAR_ID(VX + i) + 4) == xy_get[i]);
+	SREQUIRE(self && argc >= 2 && args && args[0] && args[1]);
+	const RV *a0 = args[0], *a1 = args[1];
+	SREQUIRE(((a0->kind & 0xffffff) == 0 || (a0->kind & 0xffffff) == 13) && plain(a1));
+	int check_region = a0->value > 0.5;
+	double mult = a1->value;
+	Table tc;
+	SREQUIRE(table(self, &tc));
+	RV *cl_slot = peek(&tc, CLOSE_LIGHTS);
+	SREQUIRE(cl_slot && !refcounted(cl_slot));
+	double caller_region = 0.0;
+	if (check_region) {
+		RV *cr = peek(&tc, REGION);
+		SREQUIRE(plain(cr));
+		caller_region = cr->value;
+	}
+	float cx = scalar(self, 0xb8), cy = scalar(self, 0xbc);
+	SREQUIRE(isfinite(cx) && isfinite(cy));
+
+	// Collect active obj_lightsource (621) instances matching YYGML_NewWithIteratorEx ((flags & 0x100007) == 4)
+	void *light_obj = object_by_index(621);
+	SortedLight lights[MAX_SORTED_LIGHTS];
+	int nlights = 0;
+	if (light_obj) {
+		for (const uint8_t *node = (const uint8_t *)(uintptr_t)word(light_obj, 0x44); node;
+				node = (const uint8_t *)(uintptr_t)word(node, 0)) {
+			void *inst = (void *)(uintptr_t)word(node, 8);
+			if (!inst)
+				break;
+			uint32_t fl = word(inst, 0x7c);
+			if ((fl & 0x100007u) != 4u)
+				continue;
+			SREQUIRE(nlights < MAX_SORTED_LIGHTS);
+			Table tl;
+			SREQUIRE(table(inst, &tl));
+			float lx = scalar(inst, 0xb8), ly = scalar(inst, 0xbc);
+			SREQUIRE(isfinite(lx) && isfinite(ly));
+			RV *rad = peek(&tl, RADIUS);
+			SREQUIRE(plain(rad));
+			double lreg = 0.0;
+			int lbyp = 0;
+			if (check_region) {
+				RV *lr = peek(&tl, REGION), *lb = peek(&tl, BYPASS);
+				SREQUIRE(plain(lr) && lb && ((lb->kind & 0xffffff) == 0 || (lb->kind & 0xffffff) == 13));
+				lreg = lr->value;
+				lbyp = lb->value > 0.5;
+			}
+			lights[nlights].inst = inst;
+			lights[nlights].lx = lx;
+			lights[nlights].ly = ly;
+			lights[nlights].radius = rad->value;
+			lights[nlights].region = lreg;
+			lights[nlights].bypass = lbyp;
+			lights[nlights].rd_slot = peek(&tl, RDIST);
+			nlights++;
+		}
+	}
+
+	uint32_t z = 0;
+	memcpy(&result->value, &z, 4);
+	result->kind = 5;
+	cl_slot->value = 0.0;
+	cl_slot->kind = 0;
+	const double eps = *epsilon;
+	int count = 0;
+
+	// YYGML_NewWithIteratorEx + WithIteratorNext traverses m_Instances in exact reverse order
+	for (int i = nlights - 1; i >= 0; i--) {
+		SortedLight *L = &lights[i];
+		int pass = 1;
+		if (check_region && fabs(L->region - caller_region) > eps) {
+			pass = 0;
+			if (L->bypass) {
+				RV cargs[7] = {real(L->lx), real(L->ly), real(cx), real((double)cy - 32.0),
+					{0, 0, 15}, {0, 0, 13}, {0, 0, 13}};
+				uint32_t door[2] = {343, 0x01000000};
+				memcpy(&cargs[4].value, door, 8);
+				RV hit, noone = real(-4.0);
+				builtin(COLLISION, &hit, L->inst, self, 7, cargs);
+				pass = compare(&hit, &noone, eps, 0) == 0;
+				if (refcounted(&hit))
+					release(&hit);
+			}
+		}
+		if (!pass)
+			continue;
+		float dx = cx - L->lx, dy = cy - L->ly, s = dy * dy;
+		s = s + dx * dx;
+		float r;
+		__asm__("vsqrt.f32 %0, %1" : "=t"(r) : "t"(s));
+		double rdist_val = (double)r + (sorted_fault ? 0.5 : 0.0);
+		write_real_slot(L->inst, L->rd_slot, RDIST, rdist_val);
+		RV limit = real(L->radius * mult);
+		double d = rdist_val - limit.value;
+		RV rd_rv = real(rdist_val);
+		int c = d == d ? (fabs(d) <= eps ? 0 : d < 0.0 ? -1 : 1) : compare(&rd_rv, &limit, eps, 1);
+		if (c != -2 && c < 0) {
+			RV id = {0, 0, 5};
+			if (get_direct(L->inst, VAR_ID(ID), (int)0x80000000, &id, 0, 0)) {
+				set_direct(self, VAR_ID(CLOSE_LIGHT_ARRAY), count, &id);
+				if (refcounted(&id))
+					release(&id);
+			} else if (refcounted(&id))
+				release(&id);
+			count++;
+			RV *cl = table(self, &tc) ? peek(&tc, CLOSE_LIGHTS) : NULL;
+			if (cl && !refcounted(cl)) {
+				cl->value = (double)count;
+				cl->kind = 0;
+			} else {
+				RV *sl = standard_ref(self, VAR_ID(CLOSE_LIGHTS));
+				if (refcounted(sl))
+					release(sl);
+				*sl = real((double)count);
+			}
+		}
+	}
+	return 1;
+}
+
+typedef struct {
+	uint32_t res_lo, res_kind;
+	RV count;
+	int n, nlights, overflow;
+	RV entry[REC_MAX];
+	void *light[MAX_SORTED_LIGHTS];
+	RV rdist[MAX_SORTED_LIGHTS];
+} ExtSnap;
+static ExtSnap esnap[2];
+
+static void take_ext(int p, void *caller, const RV *res) {
+	ExtSnap *s = &esnap[p];
+	memset(s, 0, sizeof(*s));
+	memcpy(&s->res_lo, &res->value, 4);
+	s->res_kind = res->kind & 0xffffff;
+	Table tc;
+	RV *count = table(caller, &tc) ? peek(&tc, CLOSE_LIGHTS) : NULL;
+	memset(&s->count, 0xff, sizeof(RV));
+	if (count) {
+		s->count = *count;
+		int n = plain(count) && count->value > 0 ? (int)count->value : 0;
+		RV inst = {0, 0, 6};
+		memcpy(&inst.value, &caller, sizeof(caller));
+		for (int i = 0; i < n && i < REC_MAX; i++) {
+			RV e = {0, 0, 5};
+			variable_get(&inst, VAR_ID(CLOSE_LIGHT_ARRAY), i, &e, 0, 0);
+			if (refcounted(&e)) {
+				release(&e);
+				e.kind = 0xfffffe;
+			}
+			s->entry[i] = e;
+			s->n++;
+		}
+		if (n > REC_MAX)
+			s->overflow = 1;
+	}
+	void *light_obj = object_by_index(621);
+	if (light_obj) {
+		for (const uint8_t *node = (const uint8_t *)(uintptr_t)word(light_obj, 0x44); node;
+				node = (const uint8_t *)(uintptr_t)word(node, 0)) {
+			void *inst = (void *)(uintptr_t)word(node, 8);
+			if (!inst)
+				break;
+			if ((word(inst, 0x7c) & 0x100007u) != 4u)
+				continue;
+			if (s->nlights >= MAX_SORTED_LIGHTS) {
+				s->overflow = 1;
+				break;
+			}
+			int k = s->nlights++;
+			s->light[k] = inst;
+			Table tl;
+			RV *rd = table(inst, &tl) ? peek(&tl, RDIST) : NULL;
+			if (rd) s->rdist[k] = *rd; else memset(&s->rdist[k], 0xff, sizeof(RV));
+		}
+	}
+}
+
+static void compare_ext(void) {
+	ExtSnap *a = &esnap[0], *b = &esnap[1];
+	const char *why = NULL;
+	if (a->overflow || b->overflow)
+		why = "snapshot overflow";
+	else if (a->res_lo != b->res_lo || a->res_kind != b->res_kind)
+		why = "result differs";
+	else if (!same(&a->count, &b->count))
+		why = "close_lights differs";
+	else if (a->n != b->n)
+		why = "array length differs";
+	else if (a->nlights != b->nlights || memcmp(a->light, b->light, (size_t)a->nlights * sizeof(void *)))
+		why = "light list differs";
+	for (int i = 0; !why && i < a->n; i++)
+		if (!same(&a->entry[i], &b->entry[i]))
+			why = "array entry differs";
+	for (int i = 0; !why && i < a->nlights; i++)
+		if (!same(&a->rdist[i], &b->rdist[i]))
+			why = "rdist differs";
+	if (!why) {
+		ext_verified++;
+	} else if (ext_mismatch++ < 8)
+		debugPrintf("[LIGHTSORTED] ext mismatch: %s (lights %d/%d, close_lights %.0f/%.0f)\n", why, a->nlights,
+			b->nlights, a->count.value, b->count.value);
+}
+
+static RV *ABI ext_entry(void *self, void *other, RV *result, int argc, RV **args) {
+	uint32_t start = sceKernelGetProcessTimeLow();
+	ext_calls++;
+	if (sorted_ab_off) {
+		RV *r = orig_ext(self, other, result, argc, args);
+		ext_us += sceKernelGetProcessTimeLow() - start;
+		return r;
+	}
+	if (sorted_verify) {
+		RV res1 = *result, res2 = *result;
+		orig_ext(self, other, &res1, argc, args);
+		take_ext(0, self, &res1);
+		if (ext_native(self, &res2, argc, args)) {
+			ext_native_ok++;
+			take_ext(1, self, &res2);
+			compare_ext();
+			*result = res2;
+		} else {
+			ext_fallback++;
+			*result = res1;
+		}
+		ext_us += sceKernelGetProcessTimeLow() - start;
+		return result;
+	}
+	if (ext_native(self, result, argc, args)) {
+		ext_native_ok++;
+		ext_us += sceKernelGetProcessTimeLow() - start;
+		return result;
+	}
+	ext_fallback++;
+	RV *r = orig_ext(self, other, result, argc, args);
+	ext_us += sceKernelGetProcessTimeLow() - start;
+	return r;
+}
+
+static int sorted_native(void *self, void *other, RV *result, int argc, RV **args) {
+	SREQUIRE(fast && set_position && get_direct && set_direct && *functions && *run_room && object_hash && *object_hash);
+	SREQUIRE(change_array && activate_array && change_array[2] == 0 && activate_array[2] == 0);
+	SREQUIRE(isfinite(*epsilon) && *epsilon >= 0);
+	for (int n = 0; n < NVARS; n++)
+		SREQUIRE(VAR_ID(n) >= 0);
+	SREQUIRE(fn_desc[COLLISION][1] >= 0 && fn_desc[COLLISION][1] < 16384 &&
+		(*functions)[fn_desc[COLLISION][1]].call == builtins[COLLISION]);
+	for (int i = 0; i < 2; i++)
+		SREQUIRE(*builtin_count > 0 && (uint32_t)VAR_ID(VX + i) < (uint32_t)*builtin_count &&
+			word(builtin_variables, 16 * VAR_ID(VX + i) + 4) == xy_get[i] &&
+			word(builtin_variables, 16 * VAR_ID(VX + i) + 8) == xy_set[i]);
+	SREQUIRE(self && argc >= 1 && args && args[0]);
+	const RV *a0 = args[0];
+	SREQUIRE((a0->kind & 0xffffff) == 0 || (a0->kind & 0xffffff) == 13);
+	int check_region = a0->value > 0.5;
+	Table tc;
+	SREQUIRE(table(self, &tc));
+	RV *cl_slot = peek(&tc, CLOSE_LIGHTS);
+	SREQUIRE(cl_slot && !refcounted(cl_slot));
+	double caller_region = 0.0;
+	if (check_region) {
+		RV *cr = peek(&tc, REGION);
+		SREQUIRE(plain(cr));
+		caller_region = cr->value;
+	}
+	float cx = scalar(self, 0xb8), cy = scalar(self, 0xbc);
+	SREQUIRE(isfinite(cx) && isfinite(cy) && fabsf(cx) < 100000.0f && fabsf(cy) < 100000.0f);
+
+	// Collect all active obj_lightsource (621) instances in m_Instances order (identical to Command_InstanceNearest)
+	void *light_obj = object_by_index(621);
+	SortedLight lights[MAX_SORTED_LIGHTS];
+	int nlights = 0;
+	if (light_obj) {
+		for (const uint8_t *node = (const uint8_t *)(uintptr_t)word(light_obj, 0x44); node;
+				node = (const uint8_t *)(uintptr_t)word(node, 0)) {
+			void *inst = (void *)(uintptr_t)word(node, 8);
+			if (!inst)
+				break;
+			uint32_t fl = word(inst, 0x7c);
+			if (fl & 0x100003u)
+				continue;
+			SREQUIRE((fl & 4u) != 0); // must also be active for with (obj_lightsource)
+			SREQUIRE(!word(inst, 0x70)); // non-skeleton so unparked SetPosition(lx, ly) is a guaranteed no-op
+			SREQUIRE(inst != self && nlights < MAX_SORTED_LIGHTS);
+			Table tl;
+			SREQUIRE(table(inst, &tl));
+			float lx = scalar(inst, 0xb8), ly = scalar(inst, 0xbc);
+			SREQUIRE(isfinite(lx) && isfinite(ly) && fabsf(lx) < 100000.0f && fabsf(ly) < 100000.0f);
+			RV *rad = peek(&tl, RADIUS);
+			SREQUIRE(plain(rad) && rad->value < 100000.0);
+			double lreg = 0.0;
+			int lbyp = 0;
+			if (check_region) {
+				RV *lr = peek(&tl, REGION), *lb = peek(&tl, BYPASS);
+				SREQUIRE(plain(lr) && lb && ((lb->kind & 0xffffff) == 0 || (lb->kind & 0xffffff) == 13));
+				lreg = lr->value;
+				lbyp = lb->value > 0.5;
+			}
+			// Exact Command_InstanceNearest float32 squared distance: dy*dy + dx*dx (-ffp-contract=off)
+			float dy = ly - cy, dx = lx - cx;
+			float d2 = dy * dy;
+			d2 = d2 + dx * dx;
+			lights[nlights].inst = inst;
+			lights[nlights].lx = lx;
+			lights[nlights].ly = ly;
+			lights[nlights].d2 = d2;
+			lights[nlights].radius = rad->value;
+			lights[nlights].region = lreg;
+			lights[nlights].bypass = lbyp;
+			lights[nlights].px_slot = peek(&tl, PX);
+			lights[nlights].py_slot = peek(&tl, PY);
+			nlights++;
+		}
+	}
+
+	// All preconditions passed: mutate game state identically to the original script
+	uint32_t z = 0;
+	memcpy(&result->value, &z, 4);
+	result->kind = 5;
+	cl_slot->value = 0.0;
+	cl_slot->kind = 0;
+	if (nlights == 0)
+		return 1;
+
+	for (int i = 0; i < nlights; i++) {
+		write_real_slot(lights[i].inst, lights[i].px_slot, PX, (double)lights[i].lx);
+		write_real_slot(lights[i].inst, lights[i].py_slot, PY, (double)lights[i].ly);
+	}
+
+	uint8_t used[MAX_SORTED_LIGHTS];
+	memset(used, 0, (size_t)nlights);
+	const double eps = *epsilon;
+	int count = 0;
+	for (int iter = 0; iter < nlights; iter++) {
+		int best = -1;
+		float best_d2 = FLT_MAX;
+		for (int i = 0; i < nlights; i++) {
+			if (!used[i] && lights[i].d2 < best_d2) {
+				best_d2 = lights[i].d2;
+				best = i;
+			}
+		}
+		if (best < 0)
+			break;
+		float r;
+		__asm__("vsqrt.f32 %0, %1" : "=t"(r) : "t"(best_d2));
+		double dist = (double)r + (sorted_fault ? 500.0 : 0.0);
+		double limit = lights[best].radius * 1.25;
+		double d = dist - limit;
+		int c = fabs(d) <= eps ? 0 : (d < 0.0 ? -1 : 1);
+		if (!(c < 0))
+			break; // original line 20: else break
+		int pass = 1;
+		if (check_region && fabs(caller_region - lights[best].region) > eps) {
+			pass = 0;
+			if (lights[best].bypass) {
+				RV cargs[7] = {real(lights[best].lx), real(lights[best].ly), real(cx), real((double)cy - 32.0),
+					{0, 0, 15}, {0, 0, 13}, {0, 0, 13}};
+				uint32_t door[2] = {343, 0x01000000};
+				memcpy(&cargs[4].value, door, 8);
+				RV hit, noone = real(-4.0);
+				builtin(COLLISION, &hit, self, other, 7, cargs);
+				pass = compare(&hit, &noone, eps, 0) == 0;
+				if (refcounted(&hit))
+					release(&hit);
+			}
+		}
+		if (pass) {
+			RV id = {0, 0, 5};
+			if (get_direct(lights[best].inst, VAR_ID(ID), (int)0x80000000, &id, 0, 0)) {
+				set_direct(self, VAR_ID(CLOSE_LIGHT_ARRAY), count, &id);
+				if (refcounted(&id))
+					release(&id);
+			} else {
+				if (refcounted(&id))
+					release(&id);
+			}
+			count++;
+			RV *cl = table(self, &tc) ? peek(&tc, CLOSE_LIGHTS) : NULL;
+			if (cl && !refcounted(cl)) {
+				cl->value = (double)count;
+				cl->kind = 0;
+			} else {
+				RV *s = standard_ref(self, VAR_ID(CLOSE_LIGHTS));
+				if (refcounted(s))
+					release(s);
+				*s = real((double)count);
+			}
+			if (count > 5)
+				break; // original line 27: if (close_lights > 5) break
+		}
+		used[best] = 1;
+		set_position(lights[best].inst, lights[best].lx, -900000.0f); // exact near.y = -900000
+	}
+	// Restore parked lights in exact reverse m_Instances order (matching with (obj_lightsource) { x = _px; y = _py; })
+	for (int i = nlights - 1; i >= 0; i--) {
+		if (used[i])
+			set_position(lights[i].inst, lights[i].lx, lights[i].ly);
+	}
+	return 1;
+}
+
+typedef struct {
+	uint32_t res_lo, res_kind;
+	RV count;
+	int n, nlights, ndirty, overflow;
+	RV entry[16];
+	void *light[MAX_SORTED_LIGHTS];
+	float lx[MAX_SORTED_LIGHTS], ly[MAX_SORTED_LIGHTS];
+	uint32_t lflags[MAX_SORTED_LIGHTS];
+	RV px[MAX_SORTED_LIGHTS], py[MAX_SORTED_LIGHTS];
+	void *dirty[MAX_SORTED_LIGHTS];
+} SortedSnap;
+static SortedSnap ssnap[2];
+
+static int walk_dirty(void **out, int maxn) {
+	if (!s_dirty_list)
+		return 0;
+	int n = 0;
+	for (uint32_t *p = (uint32_t *)s_dirty_list[0]; p != s_dirty_list; p = (uint32_t *)p[0]) {
+		if (!p || n == maxn)
+			return -1;
+		out[n++] = p;
+	}
+	return n;
+}
+
+static void reset_dirty(void) {
+	if (!s_dirty_list)
+		return;
+	uint32_t *p = (uint32_t *)s_dirty_list[0];
+	while (p && p != s_dirty_list) {
+		uint32_t *next = (uint32_t *)p[0];
+		p[0] = p[1] = (uint32_t)p;
+		p[2] = 0;
+		p = next;
+	}
+	s_dirty_list[0] = s_dirty_list[1] = (uint32_t)s_dirty_list;
+}
+
+static void take_sorted(int p, void *caller, const RV *res) {
+	SortedSnap *s = &ssnap[p];
+	memset(s, 0, sizeof(*s));
+	memcpy(&s->res_lo, &res->value, 4);
+	s->res_kind = res->kind & 0xffffff;
+	Table tc;
+	RV *count = table(caller, &tc) ? peek(&tc, CLOSE_LIGHTS) : NULL;
+	memset(&s->count, 0xff, sizeof(RV));
+	if (count) {
+		s->count = *count;
+		int n = plain(count) && count->value > 0 ? (int)count->value : 0;
+		RV inst = {0, 0, 6};
+		memcpy(&inst.value, &caller, sizeof(caller));
+		for (int i = 0; i < n && i < 16; i++) {
+			RV e = {0, 0, 5};
+			variable_get(&inst, VAR_ID(CLOSE_LIGHT_ARRAY), i, &e, 0, 0);
+			if (refcounted(&e)) {
+				release(&e);
+				e.kind = 0xfffffe;
+			}
+			s->entry[i] = e;
+			s->n++;
+		}
+		if (n > 16)
+			s->overflow = 1;
+	}
+	void *light_obj = object_by_index(621);
+	if (light_obj) {
+		for (const uint8_t *node = (const uint8_t *)(uintptr_t)word(light_obj, 0x44); node;
+				node = (const uint8_t *)(uintptr_t)word(node, 0)) {
+			void *inst = (void *)(uintptr_t)word(node, 8);
+			if (!inst)
+				break;
+			if (word(inst, 0x7c) & 0x100003u)
+				continue;
+			if (s->nlights >= MAX_SORTED_LIGHTS) {
+				s->overflow = 1;
+				break;
+			}
+			int k = s->nlights++;
+			s->light[k] = inst;
+			s->lx[k] = scalar(inst, 0xb8);
+			s->ly[k] = scalar(inst, 0xbc);
+			s->lflags[k] = word(inst, 0x7c);
+			Table tl;
+			RV *px = table(inst, &tl) ? peek(&tl, PX) : NULL;
+			RV *py = px ? peek(&tl, PY) : NULL;
+			if (px) s->px[k] = *px; else memset(&s->px[k], 0xff, sizeof(RV));
+			if (py) s->py[k] = *py; else memset(&s->py[k], 0xff, sizeof(RV));
+		}
+	}
+	s->ndirty = walk_dirty(s->dirty, MAX_SORTED_LIGHTS);
+	if (s->ndirty < 0)
+		s->overflow = 1;
+}
+
+static void compare_sorted(void) {
+	SortedSnap *a = &ssnap[0], *b = &ssnap[1];
+	const char *why = NULL;
+	if (a->overflow || b->overflow)
+		why = "snapshot overflow";
+	else if (a->res_lo != b->res_lo || a->res_kind != b->res_kind)
+		why = "result differs";
+	else if (!same(&a->count, &b->count))
+		why = "close_lights differs";
+	else if (a->n != b->n)
+		why = "array length differs";
+	else if (a->nlights != b->nlights || memcmp(a->light, b->light, (size_t)a->nlights * sizeof(void *)))
+		why = "light list differs";
+	else if (a->ndirty != b->ndirty || (a->ndirty > 0 && memcmp(a->dirty, b->dirty, (size_t)a->ndirty * sizeof(void *))))
+		why = "dirty list differs";
+	for (int i = 0; !why && i < a->n; i++)
+		if (!same(&a->entry[i], &b->entry[i]))
+			why = "array entry differs";
+	for (int i = 0; !why && i < a->nlights; i++) {
+		if (memcmp(&a->lx[i], &b->lx[i], 4) || memcmp(&a->ly[i], &b->ly[i], 4))
+			why = "light x/y differs";
+		else if (a->lflags[i] != b->lflags[i])
+			why = "light flags differ";
+		else if (!same(&a->px[i], &b->px[i]) || !same(&a->py[i], &b->py[i]))
+			why = "light _px/_py differs";
+	}
+	if (!why) {
+		sorted_verified++;
+	} else if (sorted_mismatch++ < 8)
+		debugPrintf("[LIGHTSORTED] sorted mismatch: %s (lights %d/%d, close_lights %.0f/%.0f, dirty %d/%d)\n", why,
+			a->nlights, b->nlights, a->count.value, b->count.value, a->ndirty, b->ndirty);
+}
+
+// Returns 1 if sorted_native could execute a cross-region door-ray Command_CollisionLine (which drains parked lights
+// into the R-tree so verify mode cannot restore the pre-call R-tree before running orig_sorted).
+static int sorted_may_door_ray(void *self, int argc, RV **args) {
+	if (!self || argc < 1 || !args || !args[0])
+		return 1;
+	const RV *a0 = args[0];
+	if (((a0->kind & 0xffffff) != 0 && (a0->kind & 0xffffff) != 13) || !(a0->value > 0.5))
+		return 0;
+	Table tc;
+	if (!table(self, &tc))
+		return 1;
+	RV *cr = peek(&tc, REGION);
+	if (!plain(cr))
+		return 1;
+	double caller_region = cr->value;
+	const double eps = *epsilon;
+	void *light_obj = object_by_index(621);
+	if (!light_obj)
+		return 0;
+	for (const uint8_t *node = (const uint8_t *)(uintptr_t)word(light_obj, 0x44); node;
+			node = (const uint8_t *)(uintptr_t)word(node, 0)) {
+		void *inst = (void *)(uintptr_t)word(node, 8);
+		if (!inst)
+			break;
+		if (word(inst, 0x7c) & 0x100003u)
+			continue;
+		Table tl;
+		if (!table(inst, &tl))
+			return 1;
+		RV *lr = peek(&tl, REGION), *lb = peek(&tl, BYPASS);
+		if (!plain(lr) || !lb || ((lb->kind & 0xffffff) != 0 && (lb->kind & 0xffffff) != 13))
+			return 1;
+		if (lb->value > 0.5 && fabs(caller_region - lr->value) > eps)
+			return 1;
+	}
+	return 0;
+}
+
+static RV *ABI sorted_entry(void *self, void *other, RV *result, int argc, RV **args) {
+	uint32_t start = sceKernelGetProcessTimeLow();
+	sorted_calls++;
+	if (sorted_ab_off) {
+		RV *r = orig_sorted(self, other, result, argc, args);
+		sorted_us += sceKernelGetProcessTimeLow() - start;
+		return r;
+	}
+	if (sorted_verify) {
+		if (sorted_may_door_ray(self, argc, args)) {
+			sorted_fallback++;
+			RV *r = orig_sorted(self, other, result, argc, args);
+			sorted_us += sceKernelGetProcessTimeLow() - start;
+			return r;
+		}
+		if (s_dirty_list && update_tree && s_dirty_list[0] != (uint32_t)s_dirty_list)
+			update_tree();
+		// Save pre-state of lights' flags so native and original run from identical clean collision state
+		uint32_t pre_flags[MAX_SORTED_LIGHTS];
+		void *pre_light[MAX_SORTED_LIGHTS];
+		int pre_n = 0;
+		void *light_obj = object_by_index(621);
+		if (light_obj) {
+			for (const uint8_t *node = (const uint8_t *)(uintptr_t)word(light_obj, 0x44); node;
+					node = (const uint8_t *)(uintptr_t)word(node, 0)) {
+				void *inst = (void *)(uintptr_t)word(node, 8);
+				if (!inst) break;
+				if (word(inst, 0x7c) & 0x100003u) continue;
+				if (pre_n < MAX_SORTED_LIGHTS) {
+					pre_light[pre_n] = inst;
+					pre_flags[pre_n] = word(inst, 0x7c);
+					pre_n++;
+				}
+			}
+		}
+		RV res_nat = *result, res_ori = *result;
+		if (sorted_native(self, other, &res_nat, argc, args)) {
+			sorted_native_ok++;
+			take_sorted(1, self, &res_nat);
+			// Restore clean dirty list and light flags before running original so its state stays
+			reset_dirty();
+			for (int i = 0; i < pre_n; i++)
+				*(uint32_t *)((uint8_t *)pre_light[i] + 0x7c) = pre_flags[i];
+			orig_sorted(self, other, &res_ori, argc, args);
+			take_sorted(0, self, &res_ori);
+			compare_sorted();
+			*result = res_ori;
+		} else {
+			sorted_fallback++;
+			orig_sorted(self, other, result, argc, args);
+		}
+		sorted_us += sceKernelGetProcessTimeLow() - start;
+		return result;
+	}
+	if (sorted_native(self, other, result, argc, args)) {
+		sorted_native_ok++;
+		sorted_us += sceKernelGetProcessTimeLow() - start;
+		return result;
+	}
+	sorted_fallback++;
+	RV *r = orig_sorted(self, other, result, argc, args);
+	sorted_us += sceKernelGetProcessTimeLow() - start;
+	return r;
+}
+
 static int check_call(uintptr_t site, uintptr_t plt, uintptr_t direct) {
 	uint32_t ins = *(uint32_t *)site;
 	uintptr_t target = site + 8 + (uintptr_t)((int32_t)(ins << 8) >> 6);
@@ -568,24 +1312,12 @@ static void patch_call(uintptr_t site, uint32_t *veneer, uintptr_t wrapper) {
 	kuKernelFlushCaches((void *)site, 4);
 }
 
-int light_array_install(void *(*rx_alloc)(size_t)) {
-	// ELF addresses in APK 1.1.10: the script, its with target (movw r0, #621 = obj_lightsource), its iterator call
-	// sites and the PLT entries they call
-	enum { SCRIPT = 0x338756c, TARGET = 0x3387734, NEW_SITE = 0x3387758, NEXT_SITE = 0x3388380,
-	       PLT_NEW = 0x4ab0e00, PLT_NEXT = 0x4ab0e30 };
+static int resolve_common(void) {
+	if (common_resolved)
+		return 1;
 #define RESOLVE(v, t, n) do { v = (t)so_symbol(&yoyoloader_mod, n); if (!v) return 0; } while (0)
-	uintptr_t entry;
-	RESOLVE(entry, uintptr_t, "_Z29gml_Script_update_light_arrayP9CInstanceS0_R8YYRValueiPPS1_");
 	RESOLVE(new_with, new_fn, "_Z21YYGML_NewWithIteratorP13SWithIteratorPP12YYObjectBaseS3_RK8YYRValue");
 	RESOLVE(next_with, next_fn, "_Z22YYGML_WithIteratorNextP13SWithIteratorPP12YYObjectBaseS3_");
-#define AT(a) (entry + (a) - SCRIPT)
-	uint32_t *w = (uint32_t *)entry;
-	if ((entry & 3) || w[0] != 0xe92d4ff0 || w[1] != 0xe28db01c || *(uint32_t *)AT(TARGET) != 0xe300026d ||
-			!check_call(AT(NEW_SITE), AT(PLT_NEW), (uintptr_t)new_with) ||
-			!check_call(AT(NEXT_SITE), AT(PLT_NEXT), (uintptr_t)next_with)) {
-		debugPrintf("light array: unexpected code in update_light_array\n");
-		return 0;
-	}
 	RESOLVE(standard_get, ref_fn, "_ZN12YYObjectBase19InternalGetYYVarRefEi");
 	RESOLVE(standard_ref, ref_fn, "_ZN12YYObjectBase20InternalGetYYVarRefLEi");
 	RESOLVE(bool_value, bool_fn, "_Z11BOOL_RValuePK6RValue");
@@ -598,6 +1330,9 @@ int light_array_install(void *(*rx_alloc)(size_t)) {
 	RESOLVE(release, free_fn, "_Z16FREE_RValue__PreP6RValue");
 	RESOLVE(push_context, push_fn, "_Z16PushContextStackP12YYObjectBase");
 	RESOLVE(pop_context, pop_fn, "_Z15PopContextStacki");
+	RESOLVE(set_position, setpos_fn, "_ZN9CInstance11SetPositionEff");
+	update_tree = (void_fn)so_symbol(&yoyoloader_mod, "_Z10UpdateTreev");
+	s_dirty_list = (uint32_t *)so_symbol(&yoyoloader_mod, "s_dirty_list");
 	RESOLVE(functions, Function **, "the_functions");
 	RESOLVE(current_function, Function **, "g_pFunction");
 	RESOLVE(epsilon, const double *, "g_GMLMathEpsilon");
@@ -605,6 +1340,12 @@ int light_array_install(void *(*rx_alloc)(size_t)) {
 	RESOLVE(builtin_count, const int *, "g_nStartGlobalVariables");
 	RESOLVE(xy_get[0], uintptr_t, "_Z4GV_XP9CInstanceiP6RValue");
 	RESOLVE(xy_get[1], uintptr_t, "_Z4GV_YP9CInstanceiP6RValue");
+	RESOLVE(xy_set[0], uintptr_t, "_Z4SV_XP9CInstanceiP6RValue");
+	RESOLVE(xy_set[1], uintptr_t, "_Z4SV_YP9CInstanceiP6RValue");
+	RESOLVE(object_hash, void **, "g_ObjectHash");
+	RESOLVE(run_room, void **, "Run_Room");
+	RESOLVE(change_array, const uint32_t *, "g_InstanceChangeArray");
+	RESOLVE(activate_array, const uint32_t *, "g_InstanceActivateDeactive");
 	for (int n = 0; n < NVARS; n++)
 		RESOLVE(var_desc[n], const int *, var_names[n]);
 	for (int n = 0; n < NFUNCS; n++) {
@@ -613,15 +1354,6 @@ int light_array_install(void *(*rx_alloc)(size_t)) {
 			RESOLVE(builtins[n], builtin_fn, fn_symbols[n]);
 	}
 #undef RESOLVE
-	// The original, run from a trampoline: its first two instructions, then a jump back
-	uint32_t *rx = rx_alloc(16);
-	if (!rx)
-		return 0;
-	uint32_t code[4] = {w[0], w[1], 0xe51ff004, (uint32_t)(entry + 8)};
-	kuKernelCpuUnrestrictedMemcpy(rx, code, sizeof(code));
-	kuKernelFlushCaches(rx, sizeof(code));
-	original_script = (script_fn)rx;
-	verify = exp_flag("lightarrayverify");
 	// lightArrayFast: F_PointDistance must be the code the inline distance copies (its bl words, to YYGetFloat, vary
 	// with patch_plt_calls and are not compared)
 	static const uint32_t pd[34] = {0xe92d48f0, 0xe28db010, 0xed2d8b02, 0xe59b5008, 0xe1a04000, 0xe3a00000, 0xe3a01002,
@@ -641,6 +1373,37 @@ int light_array_install(void *(*rx_alloc)(size_t)) {
 	garbage_collection = (const uint8_t *)so_symbol(&yoyoloader_mod, "g_fGarbageCollection");
 	if (!context_stack_base || !context_top || !context_max || !garbage_collection)
 		fast = 0;
+	common_resolved = 1;
+	return 1;
+}
+
+int light_array_install(void *(*rx_alloc)(size_t)) {
+	// ELF addresses in APK 1.1.10: the script, its with target (movw r0, #621 = obj_lightsource), its iterator call
+	// sites and the PLT entries they call
+	enum { SCRIPT = 0x338756c, TARGET = 0x3387734, NEW_SITE = 0x3387758, NEXT_SITE = 0x3388380,
+	       PLT_NEW = 0x4ab0e00, PLT_NEXT = 0x4ab0e30 };
+	if (!resolve_common())
+		return 0;
+	uintptr_t entry = so_symbol(&yoyoloader_mod, "_Z29gml_Script_update_light_arrayP9CInstanceS0_R8YYRValueiPPS1_");
+	if (!entry)
+		return 0;
+#define AT(a) (entry + (a) - SCRIPT)
+	uint32_t *w = (uint32_t *)entry;
+	if ((entry & 3) || w[0] != 0xe92d4ff0 || w[1] != 0xe28db01c || *(uint32_t *)AT(TARGET) != 0xe300026d ||
+			!check_call(AT(NEW_SITE), AT(PLT_NEW), (uintptr_t)new_with) ||
+			!check_call(AT(NEXT_SITE), AT(PLT_NEXT), (uintptr_t)next_with)) {
+		debugPrintf("light array: unexpected code in update_light_array\n");
+		return 0;
+	}
+	// The original, run from a trampoline: its first two instructions, then a jump back
+	uint32_t *rx = rx_alloc(16);
+	if (!rx)
+		return 0;
+	uint32_t code[4] = {w[0], w[1], 0xe51ff004, (uint32_t)(entry + 8)};
+	kuKernelCpuUnrestrictedMemcpy(rx, code, sizeof(code));
+	kuKernelFlushCaches(rx, sizeof(code));
+	original_script = (script_fn)rx;
+	verify = exp_flag("lightarrayverify");
 	fast_ab = fast && exp_flag("lightarrayfastab");
 	fast_fault = fast && verify && exp_flag("lightarrayfastfault");
 	close_fault = fast && verify && exp_flag("lightarrayclosefault");
@@ -658,6 +1421,54 @@ int light_array_install(void *(*rx_alloc)(size_t)) {
 	return 1;
 }
 
+void light_array_sorted_install(void) {
+	if (exp_flag("lightsorted0")) {
+		debugPrintf("native update_light_array_sorted/ext: off (exp_lightsorted0)\n");
+		return;
+	}
+	if (exp_flag("particlelightsverify")) {
+		debugPrintf("native update_light_array_sorted/ext: off (exp_particlelightsverify owns entries)\n");
+		return;
+	}
+	if (!resolve_common()) {
+		debugPrintf("native update_light_array_sorted/ext: NOT installed\n");
+		return;
+	}
+	uintptr_t ext_sym = so_symbol(&yoyoloader_mod, "_Z33gml_Script_update_light_array_extP9CInstanceS0_R8YYRValueiPPS1_");
+	uintptr_t sorted_sym = so_symbol(&yoyoloader_mod, "_Z36gml_Script_update_light_array_sortedP9CInstanceS0_R8YYRValueiPPS1_");
+	uintptr_t nearest_sym = so_symbol(&yoyoloader_mod, "_Z23Command_InstanceNearestffi");
+	if (!ext_sym || !sorted_sym || !nearest_sym) {
+		debugPrintf("native update_light_array_sorted/ext: NOT installed (missing symbols)\n");
+		return;
+	}
+	int skip_ext = debugMode && exp_flag("hzlaserdrawverify");
+	if (code_fingerprint(ext_sym, 4780) != 0x4bde4667u || code_fingerprint(sorted_sym, 7120) != 0x349d7d3au ||
+			code_fingerprint(nearest_sym, 364) != 0x121d7ca5u) {
+		debugPrintf("native update_light_array_sorted/ext: NOT installed (fingerprint ext %08x sorted %08x nearest %08x)\n",
+			code_fingerprint(ext_sym, 4780), code_fingerprint(sorted_sym, 7120), code_fingerprint(nearest_sym, 364));
+		return;
+	}
+	if (skip_ext) {
+		debugPrintf("native update_light_array_ext: off (exp_hzlaserdrawverify owns entry)\n");
+	} else {
+		orig_ext = (script_fn)entry_hook(ext_sym, (void *)&ext_entry);
+		if (!orig_ext) {
+			debugPrintf("native update_light_array_sorted/ext: NOT installed (ext hook failed)\n");
+			return;
+		}
+	}
+	orig_sorted = (script_fn)entry_hook(sorted_sym, (void *)&sorted_entry);
+	if (!orig_sorted) {
+		debugPrintf("native update_light_array_sorted/ext: NOT installed (sorted hook failed)\n");
+		return;
+	}
+	sorted_verify = exp_flag("lightsortedverify");
+	sorted_fault = sorted_verify && exp_flag("lightsortedfault");
+	sorted_ab = !sorted_verify && exp_flag("lightsortedab");
+	debugPrintf("native update_light_array_sorted%s: installed%s%s\n", skip_ext ? "" : "/ext",
+		sorted_verify ? " (verify mode)" : "", sorted_ab ? " (A/B)" : "");
+}
+
 void light_array_fast_report(int frames) {
 	if (light_array_fast || fast_ab)
 		debugPrintf("[LIGHTARRAYFAST] lightArrayFast %d: %.1f lights, %.1f close-light writes inline per frame%s\n", fast,
@@ -666,4 +1477,29 @@ void light_array_fast_report(int frames) {
 	light_array_fast = light_array_close_fast = 0;
 	if (fast_ab)
 		fast = !fast;
+}
+
+void light_array_sorted_report(int frames) {
+	static unsigned last_sc, last_sn, last_sf, last_ec, last_en, last_ef;
+	static uint32_t last_sus, last_eus;
+	unsigned sc = sorted_calls - last_sc, sn = sorted_native_ok - last_sn, sf = sorted_fallback - last_sf;
+	unsigned ec = ext_calls - last_ec, en = ext_native_ok - last_en, ef = ext_fallback - last_ef;
+	uint32_t sus = sorted_us - last_sus, eus = ext_us - last_eus;
+	if (frames > 0 && (sc || ec || sorted_ab || sorted_verify)) {
+		debugPrintf("[LIGHTSORTED] sorted %.1f/f %.1f us (nat %.1f fb %.1f) | ext %.1f/f %.1f us (nat %.1f fb %.1f)"
+			" | verify sorted %u ok %u mismatch | ext %u ok %u mismatch%s%s\n",
+			(float)sc / frames, sc ? (float)sus / sc : 0.0f, (float)sn / frames, (float)sf / frames,
+			(float)ec / frames, ec ? (float)eus / ec : 0.0f, (float)en / frames, (float)ef / frames,
+			sorted_verified, sorted_mismatch, ext_verified, ext_mismatch,
+			sorted_fault ? " FAULT INJECTED" : "",
+			sorted_ab ? (sorted_ab_off ? " | A/B: off" : " | A/B: on") : "");
+		for (int k = 0; k < 16 && sorted_reject_line[k]; k++)
+			debugPrintf("[LIGHTSORTED] fell back at light_array_native.c:%u x%u\n", sorted_reject_line[k],
+				sorted_reject_count[k]);
+	}
+	last_sc = sorted_calls; last_sn = sorted_native_ok; last_sf = sorted_fallback;
+	last_ec = ext_calls; last_en = ext_native_ok; last_ef = ext_fallback;
+	last_sus = sorted_us; last_eus = ext_us;
+	if (sorted_ab)
+		sorted_ab_off = !sorted_ab_off;
 }

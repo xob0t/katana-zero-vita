@@ -1320,6 +1320,12 @@ static void patch_performance() {
 		extern int light_array_install(void *(*rx_alloc)(size_t));
 		debugPrintf("native update_light_array: %s\n", light_array_install(katana_rx_alloc) ? "installed" : "NOT installed");
 	}
+	// update_light_array_sorted and update_light_array_ext natives (exact; light_array_native.c): cuts obj_drawactors
+	// Draw_0 and obj_pickup/obj_oil_drum light rebuilds. After particle_lights_install (which hooks them in verify).
+	{
+		extern void light_array_sorted_install(void);
+		light_array_sorted_install();
+	}
 	// The player's afterimage trails tint themselves from nearby lights: far lights skipped, the tint drawn natively
 	// (exact; trail_lights.c). club_7 while running: 1.9 -> 0.8 ms per frame.
 	if (!exp_flag("traillights0")) {
