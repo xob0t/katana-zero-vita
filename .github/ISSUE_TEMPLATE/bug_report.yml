@@ -1,0 +1,67 @@
+name: Bug report
+description: Report a crash, freeze, graphical glitch, performance drop, or gameplay issue
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Port version
+      description: Check LiveArea → `...` → Information (`01.60` = v1.6.0), or note the commit if built from source.
+      placeholder: e.g. v1.6.0 (web builder)
+    validations:
+      required: true
+
+  - type: textarea
+    id: setup
+    attributes:
+      label: Vita setup
+      description: Vita model, firmware, CPU clock (stock 444 MHz or PSVshell 500 MHz), and relevant plugins (kubridge, FdFix, libshacccg.suprx, NoTrpDrm).
+      placeholder: |
+        - Model / firmware: PS Vita 1000, 3.65 Ensō
+        - Overclock: PSVshell 500 MHz
+        - Plugins: kubridge, FdFix, libshacccg.suprx, NoTrpDrm
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened & steps to reproduce
+      description: Include the chapter/room, what happened, what you expected, and how to reproduce it.
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ### How to enable logging and find your logs
+
+        1. Open VitaShell (or connect over USB/FTP) and create or edit **`ux0:data/gms/katanazero/yyl.cfg`** (create the folders if they do not exist yet).
+        2. Add the following line:
+           ```ini
+           debugMode=1
+           ```
+           *(Optional: for performance or stutter reports, also create an empty file at **`ux0:data/gms/shared/profile`** to record per-event frame timings.)*
+        3. If **`ux0:data/gms/shared/yyl.log`** already exists, delete it first (the loader appends across launches, so removing the old file keeps the log focused on this run).
+        4. Launch Katana ZERO and reproduce the issue.
+        5. Copy the log from **`ux0:data/gms/shared/yyl.log`** and paste it or drag-and-drop it below.
+        6. If the game crashed with a `C2-12828-1` error, also check **`ux0:data/`** for the newest `psp2core-*.psp2dmp` crash dump and note or attach it if helpful.
+        7. Remove `debugMode=1` (and `profile` if created) when finished so logging does not add overhead during normal play.
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (`yyl.log`)
+      description: Drag and drop `ux0:data/gms/shared/yyl.log` here, or paste the relevant lines (especially the startup banner and the end around the issue).
+      placeholder: Drop yyl.log here or paste log lines...
+    validations:
+      required: false
+
+  - type: textarea
+    id: config
+    attributes:
+      label: Custom `yyl.cfg` (if modified)
+      description: Paste `ux0:data/gms/katanazero/yyl.cfg` if you changed any settings beyond `debugMode=1`.
+      render: ini
+    validations:
+      required: false
