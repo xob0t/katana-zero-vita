@@ -30,38 +30,45 @@ With `debugMode=1` in `yyl.cfg` the log goes to `ux0:data/gms/shared/yyl.log`.
 
 The game's Android runner (`libyoyo.so`) runs on the Vita through
 [YoYo Loader Vita](https://github.com/Rinnegatamante/yoyoloader_vita), vendored in `loader/` from upstream `e32f68f`.
+The loader patches the game in over 100 places (most with bit-for-bit identical results) and fixes vitaGL bugs that
+caused a freeze and a crash.
 
-Most rooms run at 60 fps. A few of the heaviest dip into the 30s, and as in the original, the game slows down with
-the frame rate. The Vita's CPU is the limit. To get this far, the loader patches the game in over 50 places, most of
-them with identical results, and fixes vitaGL bugs that caused a freeze and a crash.
+### Performance
 
-**GRAPHICS → 30 FPS IN COMBAT** (off by default) runs every room with enemies or a boss at a steady 30 fps with the
-game's clock doubled, so fights play at full speed instead of slowing down; the other rooms stay at 60. Input is read
-30 times a second there. The choice is saved and applies from the next room.
+At 500 MHz, nearly every room holds 60 fps — including Bunker Pt. 2, Mansion, Studio, Club, Chinatown and every stage
+of the secret Psychiatrist fight. Only the very heaviest scenes (such as the minecart room at ~55 fps, or running
+without a 500 MHz overclock) dip below 60; as in the original, the game slows down with the frame rate.
 
-Some of the speedups change what you see or play:
+- **30 FPS in combat** (**GRAPHICS → 30 FPS IN COMBAT**, off by default): runs combat and boss rooms at a steady 30 fps
+  with the game's clock doubled (30 Hz input) while other rooms stay at 60. Saved and applied from the next room. With
+  the latest optimizations it is mostly unnecessary unless you play without an overclock or enable heavy effects like
+  bloom.
 
-- Enemies think every other frame. Hits still land on time. **GAME → ENEMY AI** turns it off.
-- No touch controls: the front touch screen does nothing, and the options menu has no CONTROLS page for them.
-- Bloom, shaders and the restart and rewind effects are off by default. With bloom on, some rooms run at half the frame
-  rate. They can be turned on in **GRAPHICS**.
-- Simpler effects in heavy scenes: less lighting, lighter smoke, fog and explosions.
-- No sparks fly off the HUD's battery meter during slow motion.
-- The flamethrower's flames don't light up the room.
+### Gameplay & visual differences
 
-Each can be undone in `ux0:data/gms/katanazero/yyl.cfg`; [docs/changes.md](docs/changes.md) lists them all.
+Every change below can be undone in `ux0:data/gms/katanazero/yyl.cfg`; see [docs/changes.md](docs/changes.md) for the
+full list.
 
-Enemies attack on the PC version's timing. The Android release delays their first attack and every shot by a few
-frames, which also hides the bullet in the first room's tutorial slow-mo. **GAME → ENEMY TIMING: ANDROID**
-(or `enemyTiming=1`) brings back the Android timing, along with its longer melee cooldowns and its slash, smoke and
-death slow-mo rules.
+- **Enemy AI**: enemies think every other frame while hits still land on time (**GAME → ENEMY AI** turns this off).
+- **Controls**: no touch controls — the front touch screen does nothing and the touch-only CONTROLS page is hidden.
+- **Graphics defaults**: bloom, shaders, and restart/rewind FX start off (bloom cuts frame rate heavily in some rooms);
+  re-enable them in **GRAPHICS**.
+- **Simpler heavy-scene effects**: less lighting, lighter smoke/fog/explosions, no slow-mo HUD battery sparks, and no
+  flamethrower flame lights.
+- **Replays & rewind**: end-of-level VHS replays, the bunker montage, slow-mo ghosts, and death rewinds run on a native
+  compact C engine (4 MB fixed LZ4 pool; `replays=2` restores the original GML recorder).
+- **Chinatown stutter fix**: stops retrying rim shading in `chinatown_4` after it drops below 60 fps, avoiding repeated
+  stutters on entry and restart (`lagLatch=0` restores the original behaviour).
 
-Level time limits and the slow-mo meter are the PC version's too: the Android release makes the time limits 1.5 times
-as long and the meter twice as long. **GAME → TIMER & SLOW-MO: ANDROID** (or `timerSlowmo=1`) brings them back.
+### PC rules by default
 
-The port removes the stutter at the start of chinatown_4 and after each restart there: the game stops retrying rim
-shading that the room can't hold at 60 fps. Visible: rim shading stays off where the game would have flashed it on for
-a moment between stutters. `lagLatch=0` in `yyl.cfg` brings back the game's behaviour.
+The Android release tweaks combat timing and timers compared to PC; this port restores the PC rules by default:
+
+- **Enemy timing & combat**: PC attack timing, melee cooldowns, and slash/smoke/death slow-mo rules (Android delays
+  first attacks and shots by a few frames, hiding the bullet in the opening tutorial slow-mo). Switch back with
+  **GAME → ENEMY TIMING: ANDROID** (`enemyTiming=1`).
+- **Level timers & slow-mo**: PC time limits and slow-mo meter (Android makes time limits 1.5× and slow-mo 2× as long).
+  Switch back with **GAME → TIMER & SLOW-MO: ANDROID** (`timerSlowmo=1`).
 
 ## Building from source
 
@@ -75,6 +82,8 @@ install a source build, and how the web builder is built.
 - JNI object arrays hold real element pointers, so extension functions can take several strings.
 - `loader/loader/netflix.c` replaces the `NetflixIntegration` extension offline. Cloud save slots are stored in
   `ux0:data/gms/<game>/assets/netflix/<slot>.sav`. Leaderboards and telemetry do nothing.
+- `loader/loader/katana_trophies.c` hooks the game's achievement unlocks to native PS Vita trophies (`KTNZ00001_00`,
+  22 achievements plus Platinum; see [docs/trophies.md](docs/trophies.md)).
 - The game-specific speedups are in `loader/loader/`, mostly one file each; [docs/DEVELOPING.md](docs/DEVELOPING.md)
   maps them to their files, settings and the `exp_*` flags that turn each change off for comparison.
 
