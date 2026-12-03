@@ -49,6 +49,7 @@
 #include "main.h"
 #include "hang_watch.h"
 #include "asyncsave.h"
+#include "save_compat.h"
 #include "config.h"
 #include "dialog.h"
 #include "so_util.h"
@@ -265,6 +266,9 @@ void loadConfig(const char *game) {
 			else if (strcmp("replays", buffer) == 0 && value >= 0 && value <= 2) replays = value;
 			// asyncSave: 1 checkpoints and options are written by a background thread (default), 0 on the game thread
 			else if (strcmp("asyncSave", buffer) == 0) { extern int asyncsave_cfg; asyncsave_cfg = value; }
+			// saveFormat: 1 KatanaSave.zero kept in the PC (Steam) format so it copies between PC and Vita (default), 0 the
+			// Android format as before
+			else if (strcmp("saveFormat", buffer) == 0) savecompat_cfg = value ? 1 : 0;
 			// trophies: 1 PS Vita trophies enabled (default), 0 disabled
 			else if (strcmp("trophies", buffer) == 0) { extern int trophies_cfg; trophies_cfg = value; }
 			else if (strcmp("rain", buffer) == 0 && value >= 0 && value <= 2) rain_level = value;
@@ -2075,12 +2079,17 @@ FILE *fopen_hook(char *file, char *mode) {
 #endif
 				char patched_fname[256];
 				sprintf(patched_fname, "%s%s", data_path_root, file);
-				FILE *f = fopen_save(patched_fname, mode, &waited);
+				FILE *f = savecompat_fopen(patched_fname, mode);
+				if (!f)
+					f = fopen_save(patched_fname, mode, &waited);
 				return f ? f : fopen_buffered(patched_fname, mode);
 			}
 		}
 	}
-	FILE *f = fopen_save(file, mode, &waited);
+	// KatanaSave.zero: stored in the PC format (save_compat.c)
+	FILE *f = savecompat_fopen(file, mode);
+	if (!f)
+		f = fopen_save(file, mode, &waited);
 	if (f)
 		return f;
 	if (mode[0] == 'w')
@@ -4035,6 +4044,7 @@ void *pthread_main(void *arg) {
 	katana_trophies_init(WORKER_THREAD_CPU_MASK);
 	boot_mark("patch_gamepad + asyncsave_init + trophies");
 	patch_netflix();
+	savecompat_init(data_path);
 	patch_katana();
 	boot_mark("patch_netflix + patch_katana");
 #ifdef STANDALONE_MODE

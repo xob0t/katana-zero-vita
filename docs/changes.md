@@ -23,6 +23,7 @@ original; settings go in `ux0:data/gms/katanazero/yyl.cfg`.
 | Laser deaths cut the body into fewer, thicker slices | `dissolveChunkScale=1` |
 | At most 3 copies of one sound and 32 voices at once | `sameSoundLimit=0`, `maxVoices=0` |
 | Checkpoints are saved in the background: a crash right after one can lose it, never corrupt it | `asyncSave=0` |
+| The story progress file `KatanaSave.zero` is stored in the PC (Steam) format, so it can be copied to and from a PC. The game is loaded from that file, not from the Netflix cloud slot | `saveFormat=0` |
 | In slow motion the HUD's battery meter throws no sparks. Everything else on the HUD stays, and the game's random numbers come out the same | `hudSparks=1` |
 | Rain is plain dark streaks and grey splashes, without the game's fading trails and lamp-lit drops | `rain=2` (`rain=0`: no rain) |
 | End-of-level VHS replays, the bunker chapter montage, slow-mo ghosts, and death rewinds run on a native compact C engine (4 MB fixed LZ4 pool, no GML GC growth) | `replays=2` (`replays=0`: replays off) |
