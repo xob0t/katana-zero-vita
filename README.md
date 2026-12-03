@@ -31,9 +31,11 @@ With `debugMode=1` in `yyl.cfg` the log goes to `ux0:data/gms/shared/yyl.log`.
 The game's Android runner (`libyoyo.so`) runs on the Vita through
 [YoYo Loader Vita](https://github.com/Rinnegatamante/yoyoloader_vita), vendored in `loader/` from upstream `e32f68f`.
 
-Most rooms run at 60 fps. A few of the heaviest dip into the 30s, and as in the original, the game slows down with
-the frame rate. The Vita's CPU is the limit. To get this far, the loader patches the game in over 50 places, most of
-them with identical results, and fixes vitaGL bugs that caused a freeze and a crash.
+At 500 MHz, nearly every room holds 60 fps — including Bunker Pt. 2, Mansion, Studio, Club, Chinatown and every stage
+of the secret Psychiatrist fight. Only the very heaviest scenes (such as the minecart room at ~55 fps, or running
+without a 500 MHz overclock) dip below 60, and as in the original, the game slows down with the frame rate. The Vita's
+CPU is the limit. To get this far, the loader patches the game in over 100 places, most of them with bit-for-bit
+identical results, and fixes vitaGL bugs that caused a freeze and a crash.
 
 **GRAPHICS → 30 FPS IN COMBAT** (off by default) runs every room with enemies or a boss at a steady 30 fps with the
 game's clock doubled, so fights play at full speed instead of slowing down; the other rooms stay at 60. Input is read
@@ -48,6 +50,8 @@ Some of the speedups change what you see or play:
 - Simpler effects in heavy scenes: less lighting, lighter smoke, fog and explosions.
 - No sparks fly off the HUD's battery meter during slow motion.
 - The flamethrower's flames don't light up the room.
+- End-of-level VHS replays, the bunker chapter montage, slow-mo ghosts and death rewinds run on a native compact C
+  engine (4 MB fixed LZ4 pool) instead of the original GML recorder (`replays=2` restores the original).
 
 Each can be undone in `ux0:data/gms/katanazero/yyl.cfg`; [docs/changes.md](docs/changes.md) lists them all.
 
@@ -75,6 +79,8 @@ install a source build, and how the web builder is built.
 - JNI object arrays hold real element pointers, so extension functions can take several strings.
 - `loader/loader/netflix.c` replaces the `NetflixIntegration` extension offline. Cloud save slots are stored in
   `ux0:data/gms/<game>/assets/netflix/<slot>.sav`. Leaderboards and telemetry do nothing.
+- `loader/loader/katana_trophies.c` hooks the game's achievement unlocks to native PS Vita trophies (`KTNZ00001_00`,
+  22 achievements plus Platinum; see [docs/trophies.md](docs/trophies.md)).
 - The game-specific speedups are in `loader/loader/`, mostly one file each; [docs/DEVELOPING.md](docs/DEVELOPING.md)
   maps them to their files, settings and the `exp_*` flags that turn each change off for comparison.
 
