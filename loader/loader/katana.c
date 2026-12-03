@@ -719,6 +719,8 @@ void katana_late_install(void) {
 	}
 	extern void pause_stack_late_install(void);
 	pause_stack_late_install();
+	extern void rim_shader_late_install(void);
+	rim_shader_late_install(); // after virtual_capture: chains its draw_rim_shading_surface trampoline
 	if (orig_lighting_user0) {
 		runner_function **functions = (runner_function **)so_symbol(&yoyoloader_mod, "the_functions");
 		int *count = (int *)so_symbol(&yoyoloader_mod, "the_numb");

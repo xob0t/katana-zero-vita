@@ -37,6 +37,7 @@ set(EXACT_SOURCES
   loader/recolor_lights.c
   loader/region_native.c
   loader/replay_native.c
+  loader/rim_shader.c
   loader/rope_fast.c
   loader/runner_fast.c
   loader/save_compat.c

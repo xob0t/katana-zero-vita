@@ -969,6 +969,8 @@ void katana_prof_report(int frames) {
 	tilemap_native_report(frames);
 	extern void pause_stack_report(int frames);
 	pause_stack_report(frames);
+	extern void rim_shader_report(int frames);
+	rim_shader_report(frames);
 	extern void corpse_rest_report(int frames);
 	corpse_rest_report(frames);
 	extern void wobble_rest_report(int frames);

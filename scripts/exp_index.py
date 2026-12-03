@@ -42,7 +42,7 @@ SHARED = {
     # one switch times both halves of the recolor work
     "recolorlightsprof": ("recolor_lights.c", {"particle_lights.c", "recolor_lights.c"}),
     # verify hooks share runner entries; other modules yield when these verify modes are active
-    "particlelightsverify": ("particle_lights.c", {"light_array_native.c", "particle_lights.c"}),
+    "particlelightsverify": ("particle_lights.c", {"light_array_native.c", "particle_lights.c", "rim_shader.c"}),
     "hzlaserdrawverify": ("hazard_native.c", {"draw_extras_native.c", "hazard_native.c", "light_array_native.c"}),
     "drawctrlverify": ("draw_control_native.c", {"draw_control_native.c", "draw_extras_native.c"}),
 }

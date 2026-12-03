@@ -86,6 +86,8 @@ unsigned virtual_capture_rejections_used;
 struct { unsigned offset, hook, count; } virtual_capture_callers[64];
 unsigned virtual_capture_callers_used, virtual_capture_callers_dropped;
 static uintptr_t entries[NHOOKS], trampolines[NHOOKS], bias;
+static int rim_hook_idx = -1;
+static uint32_t *rim_idle_target_slot;
 static script_fn original_capture;
 static target_fn original_target;
 static reset_fn original_reset;
@@ -1283,6 +1285,10 @@ int virtual_capture_install(void *(*rx_alloc)(size_t)) {
             code[pos++] = (uint32_t)(uintptr_t)&virtual_capture_armed;
             code[pos++] = 0xe49dc004; /* pop {ip} */
             code[pos++] = 0xe51ff004; /* ldr pc,[pc,#-4] */
+            if (strcmp(h->name, "_Z35gml_Script_draw_rim_shading_surfaceP9CInstanceS0_R8YYRValueiPPS1_") == 0) {
+                rim_hook_idx = (int)i;
+                rim_idle_target_slot = (uint32_t *)(rx + 4 * pos);
+            }
             code[pos++] = (uint32_t)trampolines[i];
             code[pos++] = 0xe49dc004; /* armed: pop {ip} */
         }
@@ -1426,6 +1432,17 @@ int virtual_capture_install(void *(*rx_alloc)(size_t)) {
         kuKernelFlushCaches((void *)entries[i], 8);
     }
     installed = 1; return 1;
+}
+
+void *virtual_capture_chain_rim(void *replacement) {
+    if (!installed || rim_hook_idx < 0 || !rim_idle_target_slot)
+        return NULL;
+    uintptr_t orig = trampolines[rim_hook_idx];
+    trampolines[rim_hook_idx] = (uintptr_t)replacement;
+    uint32_t repl = (uint32_t)(uintptr_t)replacement;
+    kuKernelCpuUnrestrictedMemcpy(rim_idle_target_slot, &repl, 4);
+    kuKernelFlushCaches(rim_idle_target_slot, 4);
+    return (void *)orig;
 }
 
 /* Keep loader report accessors in the standalone implementation too.

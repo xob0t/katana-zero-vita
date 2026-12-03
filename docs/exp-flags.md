@@ -5,7 +5,7 @@ hand. `tests/test_exp_flags.py` fails when it is out of date. What each switch d
 [DEVELOPING.md](DEVELOPING.md#feature-map) (every switch must be named there) and the owning file's header
 comment. Kinds are guessed from the name.
 
-384 switches.
+387 switches.
 
 | Switch | Owner | Also read in | Kind |
 |---|---|---|---|
@@ -222,7 +222,7 @@ comment. Kinds are guessed from the name.
 | `exp_parambuf16` | `main.c` |  | other |
 | `exp_particleab` | `particle_native.c` |  | A/B |
 | `exp_particlelights0` | `katana.c` |  | off-switch |
-| `exp_particlelightsverify` | `particle_lights.c` | `light_array_native.c` | verify |
+| `exp_particlelightsverify` | `particle_lights.c` | `light_array_native.c`, `rim_shader.c` | verify |
 | `exp_particlenative0` | `particle_native.c` |  | off-switch |
 | `exp_particleverify` | `particle_native.c` |  | verify |
 | `exp_pausestackab` | `pause_stack.c` |  | A/B |
@@ -300,6 +300,9 @@ comment. Kinds are guessed from the name.
 | `exp_rfmove0` | `runner_fast.c` |  | off-switch |
 | `exp_rfprof` | `runner_fast.c` |  | profiling |
 | `exp_rfstep0` | `runner_fast.c` |  | off-switch |
+| `exp_rimshader0` | `rim_shader.c` |  | off-switch |
+| `exp_rimshaderab` | `rim_shader.c` |  | A/B |
+| `exp_rimshaderverify` | `rim_shader.c` |  | verify |
 | `exp_roomlighting1` | `room_lighting.c` |  | other |
 | `exp_ropefast0` | `katana.c` |  | off-switch |
 | `exp_runnerfast0` | `runner_fast.c` |  | off-switch |
