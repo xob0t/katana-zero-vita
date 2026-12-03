@@ -39,7 +39,9 @@ identical results, and fixes vitaGL bugs that caused a freeze and a crash.
 
 **GRAPHICS → 30 FPS IN COMBAT** (off by default) runs every room with enemies or a boss at a steady 30 fps with the
 game's clock doubled, so fights play at full speed instead of slowing down; the other rooms stay at 60. Input is read
-30 times a second there. The choice is saved and applies from the next room.
+30 times a second there. The choice is saved and applies from the next room. With the latest optimizations, nearly all
+combat rooms already hold 60 fps at 500 MHz, so this option is mostly unnecessary unless you play without an overclock
+or turn on heavy effects like bloom.
 
 Some of the speedups change what you see or play:
 
