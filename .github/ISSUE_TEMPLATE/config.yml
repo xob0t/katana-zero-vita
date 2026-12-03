@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Settings reference (yyl.cfg)
+    url: https://github.com/xob0t/katana-zero-vita/blob/main/docs/settings.md
+    about: Every yyl.cfg key, default value, and how to enable debugMode=1
+  - name: Port changes & known behaviour
+    url: https://github.com/xob0t/katana-zero-vita/blob/main/docs/changes.md
+    about: Full list of intentional visual, gameplay, and performance changes
