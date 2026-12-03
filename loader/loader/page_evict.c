@@ -18,9 +18,13 @@
  *   when its batch is drawn). At a room change that is every page of the previous rooms the new one hasn't drawn yet
  *   (with only the age rule, a room hop found nothing to unload: the old room's pages were drawn a frame ago). Never the
  *   texture of the runner's pending batch (g_pLastTexture) or a texture vitaGL drew into or attached to a framebuffer,
- *   never a page loaded in the current room that hasn't been drawn yet, and never a page the game asked to have
- *   resident in any room (obj_texture_page_master's Room Start calls texture_prefetch; page_restore.c records the
- *   requests): level select asks for the UI and button glyph pages, and factory_0 draws its glyph page mid-walk;
+ *   never a page loaded in the current room that hasn't been drawn yet, never a page the current room itself asked to
+ *   have resident (obj_texture_page_master's Room Start calls texture_prefetch; page_restore.c records the requests),
+ *   and at room start (within EVICT_MIN_AGE frames) never a page another room asked for either (level select asks for
+ *   the UI and button glyph pages, and factory_0 draws its glyph page mid-walk). Once mid-room (EVICT_MIN_AGE frames
+ *   after room start), another room's prefetched page that the current room has never drawn may be unloaded as a last
+ *   resort after all non-requested candidates, so a stale single-room prefetch (e.g. room_folder's page 23 in
+ *   room_motel_0) doesn't force a mid-room spill and 1.5 s full flush;
  * - pages drawn in fewer of the recent rooms go first (a score per page: +1 for each room that drew it, -1 for each
  *   that didn't, up to ROOMS_SCORE_MAX), then the oldest; a page at least as large as the request with the lowest
  *   score is unloaded first (its block alone fits it); a probe allocation after each, until the request fits;
@@ -177,6 +181,7 @@ typedef struct {
 	uint32_t last_use;
 	size_t bytes;
 	int score;
+	uint8_t requested; // 0: not prefetched, 1: prefetched in another room (last-resort tier mid-room)
 } candidate;
 
 // The current room, and the frame it started in. The runner switches rooms inside Process, so the new room's first
@@ -232,28 +237,34 @@ static int gather(candidate *c, size_t size) {
 		// The pause skips the room's tile layers (pause_bg.c): their pages stay as if drawn
 		if (pause_tiles_protects(use))
 			continue;
-		// Never a page the game asked to have resident (texture_prefetch, recorded by page_restore.c), in any room: level
-		// select asks for the UI and button glyph pages, which levels draw later (factory_0 needs its glyph page
-		// mid-walk; unloading it at the room start brought a spill and a full flush mid-room). When those are all that
-		// is left, the room's pages don't fit together: the page spills and the recovery flush runs at the room start,
-		// as before, with page_restore.c loading the requested pages back.
-		if (page_restore_requested(t))
+		// Never evict a page the current room itself asked to have resident (texture_prefetch, recorded by
+		// page_restore.c). Pages another room asked for (req == 1, e.g. level select's UI/glyph pages or a prior
+		// room's level page like room_folder's page 23) stay protected during room start (first EVICT_MIN_AGE frames,
+		// so factory_0 keeps level select's glyph page across its room-start flush) and whenever the current room has
+		// drawn them. Mid-room, an other-room prefetch that this room has never drawn is kept as a last-resort tier
+		// after all non-requested candidates, avoiding a mid-room spill and 1.5 s full recovery flush.
+		int req = page_restore_requested(t);
+		if (req == 2)
+			continue;
+		if (req == 1 && (now - room_start < EVICT_MIN_AGE || (int32_t)(use - room_start) >= 0))
 			continue;
 		c[n].tex = t;
 		c[n].last_use = use;
 		c[n].score = k >= 0 ? track[k].rooms : 0;
 		c[n].bytes = (size_t)((w + 7) & ~7u) * h * 4;
+		c[n].requested = (uint8_t)(req ? 1 : 0);
 		n++;
 	}
 	for (int i = 1; i < n; i++)
-		for (int j = i; j > 0 && (c[j].score < c[j - 1].score ||
-				(c[j].score == c[j - 1].score && (int32_t)(c[j].last_use - c[j - 1].last_use) < 0)); j--) {
+		for (int j = i; j > 0 && (c[j].requested < c[j - 1].requested ||
+				(c[j].requested == c[j - 1].requested && (c[j].score < c[j - 1].score ||
+				(c[j].score == c[j - 1].score && (int32_t)(c[j].last_use - c[j - 1].last_use) < 0)))); j--) {
 			candidate x = c[j];
 			c[j] = c[j - 1];
 			c[j - 1] = x;
 		}
 	for (int i = 0; i < n; i++)
-		if (c[i].bytes >= size && c[i].score <= c[0].score) {
+		if (c[i].requested == c[0].requested && c[i].bytes >= size && c[i].score <= c[0].score) {
 			candidate x = c[i];
 			memmove(&c[1], &c[0], i * sizeof(candidate));
 			c[0] = x;
