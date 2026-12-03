@@ -39,6 +39,7 @@ set(EXACT_SOURCES
   loader/replay_native.c
   loader/rope_fast.c
   loader/runner_fast.c
+  loader/save_compat.c
   loader/shadow_native.c
   loader/smoke_create.c
   loader/smokestep_native.c

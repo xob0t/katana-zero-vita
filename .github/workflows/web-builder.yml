@@ -96,6 +96,18 @@ jobs:
             echo "::endgroup::"
           done
 
+      - name: save_compat
+        # PC <-> Android KatanaSave.zero conversion: both games' hashes on real saves, byte-exact round trips
+        run: |
+          gcc -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iloader/loader tests/save_compat_test.c -o save-compat-test -lm
+          ./save-compat-test
+
+      - name: save_compat_runtime
+        # Boot check, backups (byte-exact, atomic, numbered), protect, runner FILEs and slot text on real files
+        run: |
+          gcc -O1 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -Iloader/loader tests/save_compat_runtime_test.c -o save-compat-runtime-test -lm
+          ./save-compat-runtime-test
+
       - name: log_format
         # debugPrintf's fast formatter vs glibc's snprintf (byte-identical output, fast path not vacuous)
         run: |

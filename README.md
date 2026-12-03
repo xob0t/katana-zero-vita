@@ -26,6 +26,21 @@ never read that folder again, so it can be deleted.
 
 With `debugMode=1` in `yyl.cfg` the log goes to `ux0:data/gms/shared/yyl.log`.
 
+### Moving progress between PC and Vita
+
+The Vita keeps the story progress in the same file format as the Steam version, so the file can be copied either way.
+Only the story progress moves; options, speedrun times and achievements stay on each system.
+
+- Vita: `ux0:data/gms/katanazero/assets/KatanaSave.zero`
+- PC: `%LOCALAPPDATA%\Katana_ZERO\KatanaSave.zero`. The game also keeps a copy named `KatanaSave<number>.zero` there (one
+  per Steam account) and loads it first, so when copying to the PC, replace both files.
+
+Copy with the game closed on both sides. The first launch of this version converts an existing Vita save and keeps
+the original as `KatanaSave.zero.vita-backup`. A file the Vita doesn't recognize (edited, or from another PC game
+version) is copied to `KatanaSave.zero.unrecognized-1` (then `-2`, ...) before anything can overwrite it, and the Vita
+continues from its own last progress. If that copy can't be made (memory card full), the file is left exactly as it is:
+the Vita keeps its progress in its own save slot until a later launch can make the copy.
+
 ## About the port
 
 The game's Android runner (`libyoyo.so`) runs on the Vita through

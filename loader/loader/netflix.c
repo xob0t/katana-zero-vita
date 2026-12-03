@@ -19,6 +19,7 @@
 #include "asyncsave.h"
 #include "file_replace.h"
 #include "main.h"
+#include "save_compat.h"
 #include "so_util.h"
 
 #define NETFLIX_EVENT_SOCIAL 70
@@ -206,6 +207,15 @@ static void nfx_wait_slot(const char *slot) {
 		asyncsave_wait_path(paths.save);
 }
 
+// The savegame slot's text (malloc), NULL if it was never written or can't be read (save_compat.c, protect mode)
+char *netflix_savegame_slot_text(void) {
+	char *data = NULL;
+	nfx_wait_slot("savegame_vita");
+	if (nfx_read_slot("savegame_vita", &data) < 0)
+		return NULL;
+	return data;
+}
+
 static int nfx_delete_slot(const char *slot) {
 	nfx_slot_paths paths;
 	pthread_mutex_lock(&nfx_slot_lock);
@@ -257,8 +267,14 @@ void *netflix_call(void *ext) {
 		if (!arg0)
 			return nfx_return_double(0.0);
 		char *data = NULL;
-		nfx_wait_slot(arg0);
-		int err = nfx_read_slot(arg0, &data);
+		int err = 0;
+		// The savegame slot follows KatanaSave.zero, so a save file copied from a PC is the one loaded (save_compat.c)
+		if (!strcmp(arg0, "savegame_vita"))
+			data = savecompat_cloud_text();
+		if (!data) {
+			nfx_wait_slot(arg0);
+			err = nfx_read_slot(arg0, &data);
+		}
 		debugPrintf("Nfxa: read slot %s (%s)\n", arg0, err ? "failed" : data ? "found" : "not found");
 		// A slot that was never written is an error, as from the SDK (its read result needs a blob). With error 0
 		// and no string, the game takes an empty options slot (written only from the options menu) for a profile
