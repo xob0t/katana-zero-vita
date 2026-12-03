@@ -207,6 +207,15 @@ static void nfx_wait_slot(const char *slot) {
 		asyncsave_wait_path(paths.save);
 }
 
+// The savegame slot's text (malloc), NULL if it was never written or can't be read (save_compat.c, protect mode)
+char *netflix_savegame_slot_text(void) {
+	char *data = NULL;
+	nfx_wait_slot("savegame_vita");
+	if (nfx_read_slot("savegame_vita", &data) < 0)
+		return NULL;
+	return data;
+}
+
 static int nfx_delete_slot(const char *slot) {
 	nfx_slot_paths paths;
 	pthread_mutex_lock(&nfx_slot_lock);

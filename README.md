@@ -38,7 +38,8 @@ Only the story progress moves; options, speedrun times and achievements stay on 
 Copy with the game closed on both sides. The first launch of this version converts an existing Vita save and keeps
 the original as `KatanaSave.zero.vita-backup`. A file the Vita doesn't recognize (edited, or from another PC game
 version) is copied to `KatanaSave.zero.unrecognized-1` (then `-2`, ...) before anything can overwrite it, and the Vita
-continues from its own last progress.
+continues from its own last progress. If that copy can't be made (memory card full), the file is left exactly as it is:
+the Vita keeps its progress in its own save slot until a later launch can make the copy.
 
 ## About the port
 

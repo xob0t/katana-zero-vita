@@ -2079,17 +2079,21 @@ FILE *fopen_hook(char *file, char *mode) {
 #endif
 				char patched_fname[256];
 				sprintf(patched_fname, "%s%s", data_path_root, file);
-				FILE *f = savecompat_fopen(patched_fname, mode);
-				if (!f)
-					f = fopen_save(patched_fname, mode, &waited);
+				int handled;
+				FILE *f = savecompat_fopen(patched_fname, mode, &handled);
+				if (handled)
+					return f;
+				f = fopen_save(patched_fname, mode, &waited);
 				return f ? f : fopen_buffered(patched_fname, mode);
 			}
 		}
 	}
-	// KatanaSave.zero: stored in the PC format (save_compat.c)
-	FILE *f = savecompat_fopen(file, mode);
-	if (!f)
-		f = fopen_save(file, mode, &waited);
+	// KatanaSave.zero: stored in the PC format (save_compat.c). A handled open is final, even when it failed.
+	int handled;
+	FILE *f = savecompat_fopen(file, mode, &handled);
+	if (handled)
+		return f;
+	f = fopen_save(file, mode, &waited);
 	if (f)
 		return f;
 	if (mode[0] == 'w')
