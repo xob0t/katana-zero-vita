@@ -36,8 +36,8 @@ caused a freeze and a crash.
 ### Performance
 
 At 500 MHz, nearly every room holds 60 fps — including Bunker Pt. 2, Mansion, Studio, Club, Chinatown and every stage
-of the secret Psychiatrist fight. Only the very heaviest scenes (such as the minecart room at ~55 fps, or running
-without a 500 MHz overclock) dip below 60; as in the original, the game slows down with the frame rate.
+of the secret Psychiatrist fight. Only the heaviest scenes (such as the minecart room at ~55 fps, or running without a
+500 MHz overclock) dip below 60; as in the original, the game slows down with the frame rate.
 
 - **30 FPS in combat** (**GRAPHICS → 30 FPS IN COMBAT**, off by default): runs combat and boss rooms at a steady 30 fps
   with the game's clock doubled (30 Hz input) while other rooms stay at 60. Saved and applied from the next room. With
