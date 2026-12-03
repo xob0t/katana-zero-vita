@@ -132,12 +132,11 @@ static unsigned reason[16];
 static unsigned v_calls, v_bad_calls, v_bad_px, v_max_diff[3], v_tick;
 static unsigned v_true_bad_px, v_true_max[3];
 
-// --- GL shader ---
+// --- GL shader (single program compiled once; tight TPE quad + early discard on transparent & interior pixels) ---
 static GLuint prog;
 static int prog_state; // 0: not built, 1: ok, -1: failed
 static GLint loc_mvp, loc_depth, loc_tex;
-static GLint loc_spr_size, loc_tpe_off, loc_tpe_src, loc_tpe_size, loc_inv_tex, loc_flip;
-static GLint loc_base, loc_tint, loc_dir, loc_rim_params, loc_col;
+static GLint loc_tpe_rect, loc_tpe_uv, loc_base, loc_tint, loc_dir, loc_rim_params, loc_col, loc_misc;
 
 static const char *vsrc =
 	"attribute vec4 a_pos_pix;\n"
@@ -152,32 +151,30 @@ static const char *vsrc =
 static const char *fsrc =
 	"precision highp float;\n"
 	"uniform sampler2D u_tex;\n"
-	"uniform vec2 u_spr_size;\n"
-	"uniform vec2 u_tpe_off;\n"
-	"uniform vec2 u_tpe_src;\n"
-	"uniform vec2 u_tpe_size;\n"
-	"uniform vec2 u_inv_tex;\n"
-	"uniform float u_flip;\n"
+	"uniform vec4 u_tpe_rect;\n"   // (qx0, tpe_yoff, tpe_w, tpe_h)
+	"uniform vec4 u_tpe_uv;\n"     // (tpe_src_x, tpe_src_y, inv_w, inv_h)
 	"uniform vec4 u_base;\n"
 	"uniform vec4 u_tint;\n"
 	"uniform vec2 u_dir;\n"
 	"uniform vec4 u_rim_params;\n" // (rim_width, steps, step_alpha, repeats)
 	"uniform vec4 u_col;\n"        // (light_col.rgb, quantized out_alpha)
+	"uniform vec4 u_misc;\n"       // (flip, off0_x, off0_y, zero_last)
 	"varying vec2 v_pix;\n"
 	"vec4 sample_spr(vec2 sp) {\n"
-	"  float qx0 = (u_flip > 0.0) ? u_tpe_off.x : (u_spr_size.x - u_tpe_off.x - u_tpe_size.x);\n"
-	"  float dx = sp.x - qx0;\n"
-	"  float dy = sp.y - u_tpe_off.y;\n"
-	"  if (dx < 0.0 || dx >= u_tpe_size.x || dy < 0.0 || dy >= u_tpe_size.y)\n"
+	"  float dx = sp.x - u_tpe_rect.x;\n"
+	"  float dy = sp.y - u_tpe_rect.y;\n"
+	"  if (dx < 0.0 || dx >= u_tpe_rect.z || dy < 0.0 || dy >= u_tpe_rect.w)\n"
 	"    return vec4(0.0);\n"
-	"  float tx = (u_flip > 0.0) ? max(dx - 0.001, 0.0) : min(u_tpe_size.x - dx + 0.001, u_tpe_size.x - 0.5);\n"
-	"  vec2 uv = (u_tpe_src + floor(vec2(tx, dy)) + 0.5) * u_inv_tex;\n"
+	"  float tx = (u_misc.x > 0.0) ? max(dx - 0.001, 0.0) : min(u_tpe_rect.z - dx + 0.001, u_tpe_rect.z - 0.5);\n"
+	"  vec2 uv = (u_tpe_uv.xy + floor(vec2(tx, dy)) + 0.5) * u_tpe_uv.zw;\n"
 	"  return texture2D(u_tex, uv);\n"
 	"}\n"
 	"void main() {\n"
 	"  vec2 p = floor(v_pix - 0.004) + 0.5;\n"
-	"  if (p.x >= u_spr_size.x || p.y >= u_spr_size.y) discard;\n"
 	"  vec4 t0 = sample_spr(p);\n"
+	"  if (t0.a <= 0.0) discard;\n"
+	"  vec4 tk0 = sample_spr(p - u_misc.yz);\n"
+	"  if (tk0.a >= 1.0) discard;\n"
 	"  vec4 d = vec4(0.0, 0.0, 0.0, 1.0);\n"
 	"  vec4 s0 = vec4(t0.rgb * u_base.rgb, t0.a * u_base.a);\n"
 	"  d = floor((s0 * s0.a + d * (1.0 - s0.a)) * 255.0 + 0.5) / 255.0;\n"
@@ -185,19 +182,24 @@ static const char *fsrc =
 	"    vec4 s1 = vec4(t0.rgb * u_tint.rgb, t0.a * u_tint.a);\n"
 	"    d = floor((s1 * s1.a + d * (1.0 - s1.a)) * 255.0 + 0.5) / 255.0;\n"
 	"  }\n"
-	"  float a = 1.0;\n"
-	"  float steps = u_rim_params.y;\n"
+	"  d = floor((d * (1.0 - tk0)) * 255.0 + 0.5) / 255.0;\n"
+	"  float loop_end = u_rim_params.y - u_misc.w;\n"
 	"  float step_a = u_rim_params.z;\n"
-	"  for (int k = 0; k < 9; k++) {\n"
+	"  float a = 1.0 - step_a;\n"
+	"  for (int k = 1; k < 9; k++) {\n"
 	"    float fk = float(k);\n"
-	"    if (fk < steps) {\n"
-	"      vec2 off = floor(u_dir * (u_rim_params.x - fk) * 16.0 + 0.5) / 16.0;\n"
-	"      vec4 tk = sample_spr(p - off);\n"
-	"      float aq = floor(clamp(a, 0.0, 1.0) * 255.0) / 255.0;\n"
-	"      vec4 sk = vec4(tk.rgb, tk.a * aq);\n"
-	"      d = floor((d * (1.0 - sk)) * 255.0 + 0.5) / 255.0;\n"
-	"      a -= step_a;\n"
-	"    }\n"
+	"    if (fk >= loop_end) break;\n"
+	"    vec2 off = floor(u_dir * (u_rim_params.x - fk) * 16.0 + 0.5) / 16.0;\n"
+	"    vec4 tk = sample_spr(p - off);\n"
+	"    float aq = floor(clamp(a, 0.0, 1.0) * 255.0) / 255.0;\n"
+	"    vec4 sk = vec4(tk.rgb, tk.a * aq);\n"
+	"    d = floor((d * (1.0 - sk)) * 255.0 + 0.5) / 255.0;\n"
+	"    a -= step_a;\n"
+	"  }\n"
+	"  if (u_misc.w > 0.5) {\n"
+	"    float aq = floor(clamp(a, 0.0, 1.0) * 255.0) / 255.0;\n"
+	"    vec4 sk = vec4(t0.rgb, t0.a * aq);\n"
+	"    d = floor((d * (1.0 - sk)) * 255.0 + 0.5) / 255.0;\n"
 	"  }\n"
 	"  vec4 src = floor(vec4(d.rgb * u_col.rgb, d.a * u_col.a) * 255.0 + 0.5) / 255.0;\n"
 	"  vec4 add1 = floor((src * src.a) * 255.0 + 0.5) / 255.0;\n"
@@ -243,17 +245,14 @@ static int build_program(void) {
 	loc_mvp = glGetUniformLocation(prog, "u_mvp");
 	loc_depth = glGetUniformLocation(prog, "u_depth");
 	loc_tex = glGetUniformLocation(prog, "u_tex");
-	loc_spr_size = glGetUniformLocation(prog, "u_spr_size");
-	loc_tpe_off = glGetUniformLocation(prog, "u_tpe_off");
-	loc_tpe_src = glGetUniformLocation(prog, "u_tpe_src");
-	loc_tpe_size = glGetUniformLocation(prog, "u_tpe_size");
-	loc_inv_tex = glGetUniformLocation(prog, "u_inv_tex");
-	loc_flip = glGetUniformLocation(prog, "u_flip");
+	loc_tpe_rect = glGetUniformLocation(prog, "u_tpe_rect");
+	loc_tpe_uv = glGetUniformLocation(prog, "u_tpe_uv");
 	loc_base = glGetUniformLocation(prog, "u_base");
 	loc_tint = glGetUniformLocation(prog, "u_tint");
 	loc_dir = glGetUniformLocation(prog, "u_dir");
 	loc_rim_params = glGetUniformLocation(prog, "u_rim_params");
 	loc_col = glGetUniformLocation(prog, "u_col");
+	loc_misc = glGetUniformLocation(prog, "u_misc");
 	glUseProgram(prog);
 	glUniform1i(loc_tex, 0);
 	glUseProgram(old);
@@ -487,14 +486,24 @@ typedef struct {
 } RimDraw;
 
 static void draw_rim_quads(const RimDraw *rd) {
-	float x0 = rd->draw_x, y0 = rd->draw_y;
-	float x1 = x0 + rd->cell_w * 2.0f, y1 = y0 + rd->cell_h * 2.0f;
+	float qx0 = (rd->flip > 0.0f) ? rd->tpe_xoff : (rd->sw - rd->tpe_xoff - rd->tpe_w);
+	float vx0 = qx0;
+	float vx1 = qx0 + rd->tpe_w + 0.5f;
+	float vy0 = rd->tpe_yoff;
+	float vy1 = rd->tpe_yoff + rd->tpe_h + 0.5f;
+	if (vx0 < 0.0f) vx0 = 0.0f;
+	if (vy0 < 0.0f) vy0 = 0.0f;
+	if (vx1 > rd->cell_w) vx1 = rd->cell_w;
+	if (vy1 > rd->cell_h) vy1 = rd->cell_h;
+	float x0 = rd->draw_x + vx0 * 2.0f, y0 = rd->draw_y + vy0 * 2.0f;
+	float x1 = rd->draw_x + vx1 * 2.0f, y1 = rd->draw_y + vy1 * 2.0f;
 	float verts[16] = {
-		x0, y0, 0.0f,       0.0f,
-		x1, y0, rd->cell_w, 0.0f,
-		x0, y1, 0.0f,       rd->cell_h,
-		x1, y1, rd->cell_w, rd->cell_h,
+		x0, y0, vx0, vy0,
+		x1, y0, vx1, vy0,
+		x0, y1, vx0, vy1,
+		x1, y1, vx1, vy1,
 	};
+	float zero_last = (rd->steps >= 2.0f && fabsf(rd->rim_width - (rd->steps - 1.0f)) < 1e-4f) ? 1.0f : 0.0f;
 
 	GLint old_prog = 0, old_active = 0, old_tex = 0, old_abuf = 0, old_en = 0;
 	GLboolean blend = glIsEnabled(GL_BLEND);
@@ -508,12 +517,8 @@ static void draw_rim_quads(const RimDraw *rd) {
 	glUseProgram(prog);
 	glUniformMatrix4fv(loc_mvp, 1, GL_FALSE, current_matrix + 64);
 	glUniform1f(loc_depth, *gr_depth);
-	glUniform2f(loc_spr_size, rd->sw, rd->sh);
-	glUniform2f(loc_tpe_off, rd->tpe_xoff, rd->tpe_yoff);
-	glUniform2f(loc_tpe_src, rd->tpe_src_x, rd->tpe_src_y);
-	glUniform2f(loc_tpe_size, rd->tpe_w, rd->tpe_h);
-	glUniform2f(loc_inv_tex, rd->inv_w, rd->inv_h);
-	glUniform1f(loc_flip, rd->flip);
+	glUniform4f(loc_tpe_rect, qx0, rd->tpe_yoff, rd->tpe_w, rd->tpe_h);
+	glUniform4f(loc_tpe_uv, rd->tpe_src_x, rd->tpe_src_y, rd->inv_w, rd->inv_h);
 	glUniform4f(loc_base, rd->base_r, rd->base_g, rd->base_b, rd->base_a);
 
 	glBindTexture(GL_TEXTURE_2D, rd->tex_id);
@@ -527,10 +532,13 @@ static void draw_rim_quads(const RimDraw *rd) {
 	for (int i = 0; i < rd->nlights; i++) {
 		const RimLight *l = &rd->lights[i];
 		float ta = l->darklight ? 0.0f : rd->tint_a;
+		float ox0 = floorf(l->dir_x * rd->rim_width * 16.0f + 0.5f) / 16.0f;
+		float oy0 = floorf(l->dir_y * rd->rim_width * 16.0f + 0.5f) / 16.0f;
 		glUniform4f(loc_tint, rd->tint_r, rd->tint_g, rd->tint_b, ta);
 		glUniform2f(loc_dir, l->dir_x, l->dir_y);
 		glUniform4f(loc_rim_params, rd->rim_width, rd->steps, l->step_alpha, rd->repeats);
 		glUniform4f(loc_col, l->col_r, l->col_g, l->col_b, rd->out_alpha);
+		glUniform4f(loc_misc, rd->flip, ox0, oy0, zero_last);
 		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 	}
 
