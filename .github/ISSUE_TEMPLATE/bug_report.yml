@@ -6,8 +6,8 @@ body:
     id: version
     attributes:
       label: Port version
-      description: Check LiveArea → `...` → Information (`01.60` = v1.6.0), or note the commit if built from source.
-      placeholder: e.g. v1.6.0 (web builder)
+      description: Check LiveArea → `...` → Information (`01.71` = v1.7.1), or note the commit if built from source.
+      placeholder: e.g. v1.7.1 (web builder)
     validations:
       required: true
 
@@ -27,7 +27,7 @@ body:
     id: description
     attributes:
       label: What happened & steps to reproduce
-      description: Include the chapter/room, what happened, what you expected, and how to reproduce it.
+      description: Include the chapter/room, what happened, what you expected, and how to reproduce it. For slowdowns or stutters, say where and roughly when (the log's per-room summary shows the rest).
     validations:
       required: true
 
@@ -53,9 +53,9 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: Logs (`yyl.log`)
+      label: Logs (`yyl*.log`)
       description: Drag and drop the `yyl*.log` files from `ux0:data/gms/shared/` here, or paste the relevant lines.
-      placeholder: Drop yyl.log here or paste log lines...
+      placeholder: Drop the yyl*.log files here or paste log lines...
     validations:
       required: false
 
