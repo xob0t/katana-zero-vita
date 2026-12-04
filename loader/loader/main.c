@@ -402,11 +402,14 @@ static int log_write_all(SceUID fd, const char *data, int len) {
 	return written;
 }
 
-// from becomes to, replacing it (a missing from leaves no to)
-static void log_move(const char *from, const char *to) {
+// from becomes to, replacing it (a missing from leaves no to). Returns sceIoRename's result.
+static int log_move(const char *from, const char *to) {
 	sceIoRemove(to);
-	sceIoRename(from, to);
+	return sceIoRename(from, to);
 }
+
+static int log_truncate; // the next flush starts yyl.log over: it couldn't be moved away (size-limited log only)
+static unsigned log_dropped_lines; // size-limited log: lines dropped because the buffer was full (under log_mutex)
 
 void debug_flush() {
 	if (!__atomic_load_n(&log_ready, __ATOMIC_ACQUIRE))
@@ -416,20 +419,32 @@ void debug_flush() {
 	int len = log_len;
 	sceClibMemcpy(log_flush_buf, log_buf, len);
 	log_len = 0;
+	unsigned dropped = log_dropped_lines;
+	log_dropped_lines = 0;
 	sceKernelUnlockLwMutex(&log_mutex, 1);
-	if (len) {
-		int continued = 0;
+	if (len || dropped) {
+		char note[160];
+		int note_len = 0;
 		if (!debugMode && log_file_bytes && log_file_bytes + len > LOG_FILE_CAP) {
-			log_move(LOG_PATH, LOG_PART_PATH);
+			int r = log_move(LOG_PATH, LOG_PART_PATH);
+			if (r < 0) // yyl.log stays: start it over rather than let it grow past the limit
+				log_truncate = 1;
+			note_len = snprintf(note, sizeof(note), r < 0 ?
+				"[LOG] log size limit reached; yyl.log could not be moved to yyl.1.log (0x%08X): this run's earlier lines are gone\n" :
+				"[LOG] log size limit reached: the earlier lines of this run are in yyl.1.log\n", r);
 			log_file_bytes = 0;
-			continued = 1;
 		}
-		SceUID fd = sceIoOpen(LOG_PATH, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
+		if (dropped && note_len < (int)sizeof(note) - 1)
+			note_len += snprintf(note + note_len, sizeof(note) - note_len,
+				"[LOG] %u lines not logged: the log buffer was full\n", dropped);
+		if (note_len > (int)sizeof(note) - 1)
+			note_len = sizeof(note) - 1;
+		int flags = SCE_O_WRONLY | SCE_O_CREAT | (log_truncate ? SCE_O_TRUNC : SCE_O_APPEND);
+		log_truncate = 0;
+		SceUID fd = sceIoOpen(LOG_PATH, flags, 0777);
 		if (fd >= 0) {
-			if (continued) {
-				static const char note[] = "[LOG] log size limit reached: the earlier lines of this run are in yyl.1.log\n";
-				log_file_bytes += log_write_all(fd, note, sizeof(note) - 1);
-			}
+			if (note_len > 0)
+				log_file_bytes += log_write_all(fd, note, note_len);
 			int written = log_write_all(fd, log_flush_buf, len);
 			log_file_bytes += written;
 			if (sceIoClose(fd) < 0 || written != len)
@@ -476,7 +491,9 @@ static void log_init() {
 			log_enabled = 0;
 	}
 	if (!debugMode) { // this launch starts a new yyl.log; the previous launch's files become yyl.old*.log
-		log_move(LOG_PATH, LOG_OLD_PATH);
+		SceIoStat st;
+		if (log_move(LOG_PATH, LOG_OLD_PATH) < 0 && sceIoGetstat(LOG_PATH, &st) >= 0)
+			log_truncate = 1; // it couldn't be moved: start it over rather than append past the limit
 		log_move(LOG_PART_PATH, LOG_OLD_PART_PATH);
 	}
 	__atomic_store_n(&log_ready, 1, __ATOMIC_RELEASE);
@@ -580,6 +597,15 @@ int debugPrintf(char *text, ...) {
 		}
 	}
 	sceKernelLockLwMutex(&log_mutex, 1, NULL);
+	if (!debugMode && log_len + len > LOG_BUF_SIZE) {
+		// The default log never writes to the card from the calling thread (the game thread, or a runner thread
+		// holding android_log_mutex): the line is dropped and counted, and the writer notes it
+		log_dropped_lines++;
+		sceKernelUnlockLwMutex(&log_mutex, 1);
+		if (string != local)
+			free(string);
+		return 0;
+	}
 	while (log_len + len > LOG_BUF_SIZE) {
 		sceKernelUnlockLwMutex(&log_mutex, 1);
 		debug_flush();

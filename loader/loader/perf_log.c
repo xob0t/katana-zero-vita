@@ -11,7 +11,8 @@
  *  - [SLOW] every SLOW_WINDOW_US while the game ran under SLOW_FPS: that window's fps, times and worst frame.
  *  - page_evict.c logs each texture page load ([PAGE]).
  * The per-frame work is a few additions on timestamps main_loop already takes; lines are written only on these
- * events. A frame interval over GAP_US (the Vita suspended, a system dialog) is left out of the numbers.
+ * events. A frame interval over GAP_US (the Vita suspended, a system dialog, a freeze) is logged as [PERF] and left out
+ * of the numbers, except a room's entry frame, which is always its loading.
  */
 
 #include <vitasdk.h>
@@ -82,9 +83,9 @@ static const char *name_of(int r) {
 	return n ? n : "?";
 }
 
-static void room_report(void) {
-	counters now;
-	read_counters(&now);
+// The room's report; end = the counters when its last frame ended (the next room's entry frame not included)
+static void room_report(const counters *end) {
+	const counters now = *end;
 	const span *s = &room_span;
 	if (!s->frames) {
 		debugPrintf("[ROOMPERF] %s (%d): entry frame %.1f ms, no other frames\n", name_of(room), room,
@@ -121,23 +122,25 @@ void perf_log_frame(uint64_t start, uint64_t processed, uint64_t swapped) {
 	counters before = frame_start;
 	read_counters(&frame_start); // also the next frame's start
 
-	if (interval > GAP_US) {
-		debugPrintf("[PERF] %.1f s without a frame in %s (suspended?), left out of the numbers\n", interval / 1000000.0f,
-			name_of(room));
-		window_begin = swapped;
-		window = (span){0};
-		window_start = frame_start;
-		return;
-	}
-
+	// A room change first, however long its frame took: that frame is the new room's loading
 	if (*current_room != room) {
 		if (room != -2)
-			room_report();
+			room_report(&before);
 		room = *current_room;
 		room_span = (span){0};
 		room_slowframes = 0;
 		room_entry_us = interval;
-		room_start = before; // the entry frame's loading counts for the new room
+		room_start = before; // the entry frame's loading counts for the new room only
+		return;
+	}
+
+	if (interval > GAP_US) {
+		debugPrintf("[PERF] %.1f s frame in %s (process %.1f ms, swap %.1f ms): the Vita was suspended or the game "
+			"froze; left out of the numbers\n", interval / 1000000.0f, name_of(room), process / 1000.0f,
+			swap / 1000.0f);
+		window_begin = swapped;
+		window = (span){0};
+		window_start = frame_start;
 		return;
 	}
 	span_add(&room_span, interval, process, swap);
