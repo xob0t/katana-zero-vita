@@ -228,6 +228,7 @@ Files are in `loader/loader/`. "Exact" means bit-identical game state and draws,
 
 | Tool | Files | Switch | Output |
 |---|---|---|---|
+| Default performance lines | `perf_log.c`, `gc_idle.c` (GML GC time), `page_evict.c` (`[PAGE]`) | `logging=1` (default) or `debugMode=1` | `[ROOMPERF]` per room left, `[SLOWFRAME]` frames over 50 ms (20 a room), `[SLOW]` 10-s windows under 57 fps, `[PAGE]` page loads (without debugMode) |
 | 2-second profiling report | `main.c` (`frame_profile`), `katana_prof.c`, each file's `*_report()` | `debugMode=1` | `[PROF]` and per-feature lines in `yyl.log` |
 | Stage, layer and draw-call profiler | `katana_prof.c` | `shared/profile` file | stage lines in the report |
 | Script, event and builtin timing | `katana_prof.c` | `exp_scriptprof` + `scriptprof.txt`, `exp_userprof` + `userprof.txt`, `exp_builtinprof` + `builtinprof.txt` | report |
@@ -239,18 +240,19 @@ Files are in `loader/loader/`. "Exact" means bit-identical game state and draws,
 | Allocation profilers | `main.c`, `gcalloc.c` | `exp_allocprof`, `exp_gcalloc` | `[GCALLOC]` and allocation lines |
 | Freeze locator | `hang_watch.c` | on in debugMode; `exp_hangwatch0` off, `exp_hangdump` core dump after 30 s | `hang.log` |
 | Hook registry | `hooks.c` | always | one `[HOOKS]` line at startup |
-| Startup timeline | `boot_prof.c` | always in debugMode | `[BOOT]` lines from `main()` on (kept until the log opens) |
+| Startup timeline | `boot_prof.c` | always (with the log on) | `[BOOT]` lines from `main()` on (kept until the log opens) |
 | Startup profiler | `boot_prof.c` | `exp_bootprof` | `[BOOTFN]` runner function times, `[BOOTIO]` stdio/zlib counts, `[BOOTSAMPLE]` game-thread samples, `[PREFETCH]` |
 | Memory card read benchmark | `boot_prof.c` | `exp_readbench` | `[READBENCH]` MB/s by request size and thread count (reads ~72 MB, slows that boot) |
 | Debug requests and screenshots | `screenshot.c`, `katana.c` (`katana_goto_check`) | request files below | |
 
 ## Debug files
 
-All in `ux0:data/gms/shared/`. Except `exp_*`, everything here needs `debugMode=1`.
+All in `ux0:data/gms/shared/`. Except `exp_*` and the `yyl*.log` files, everything here needs `debugMode=1`.
 
 | File | Direction | Format | Read or written | Handled by |
 |---|---|---|---|---|
-| `yyl.log` | Vita writes | text, `[seconds.ms]` prefix | Buffered, appended every 0.5 s by a writer thread. Never truncated by the loader; `scripts/bench.py` deletes it before a run. | `main.c` |
+| `yyl.log` | Vita writes | text, `[seconds.ms]` prefix | On by default (`logging=0` off). Buffered, appended every 0.5 s by a writer thread. Without `debugMode` its size is bounded: at 1 MB it moves to `yyl.1.log` and a new `yyl.log` starts; each launch moves `yyl.log` and `yyl.1.log` to `yyl.old.log` and `yyl.old.1.log`. A line that doesn't fit the 64 KB buffer is dropped and counted rather than written from the calling thread (a normal boot peaks at ~15 KB per 0.5 s); a yyl.log that can't be moved away is started over. Runner output (`[LOG]`, `[PRINTF]`, `[YYERROR]`, `[DBG]`) goes through `runner_log`: repeats collapsed; past bursts of 400 lines, 50 a second. With `debugMode=1` it is appended to across launches with no limit; `scripts/bench.py` deletes it before a run. Lines logged before `yyl.cfg` is read are dropped, except the `[BOOT]` marks. | `main.c` |
+| `yyl.1.log`, `yyl.old.log`, `yyl.old.1.log` | Vita writes | as `yyl.log` | `debugMode=0` only: the earlier part of this launch's log once it passed 1 MB, and the previous launch's two files | `main.c` |
 | `hang.log` | Vita writes | text | Appended when no frame started for 8 s, again every 30 s while frozen | `hang_watch.c` |
 | `exp_<name>` | you create | empty, or a number for the four listed above | When the feature installs (see above) | `so_util.c` and the feature |
 | `profile` | you create | empty | Once at startup: turns on heavy profiling (stage, event, GL profilers, timing in natives, `[MEM]` lines) | `main.c` |

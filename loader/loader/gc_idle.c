@@ -100,6 +100,15 @@ static int alloc_slot_hook(void *slot_mgr, void *obj) {
 	return orig_alloc_slot(slot_mgr, obj);
 }
 
+// The collections that ran, for perf_log.c ([ROOMPERF], [SLOWFRAME])
+extern uint32_t perf_gc_runs, perf_gc_us;
+static void timed_do_gc(int gen) {
+	uint32_t t0 = sceKernelGetProcessTimeLow();
+	orig_do_gc(gen);
+	perf_gc_us += sceKernelGetProcessTimeLow() - t0;
+	perf_gc_runs++;
+}
+
 static void do_generational_gc_hook(int gen) {
 	int32_t state = *gc_state;
 	int32_t room = *gc_current_room;
@@ -120,7 +129,7 @@ static void do_generational_gc_hook(int gen) {
 			frames_since_gc = 0;
 			last_room = room;
 		}
-		orig_do_gc(gen);
+		timed_do_gc(gen);
 		if (*gc_state == 0) {
 			frames_since_gc = 0;
 			last_room = *gc_current_room;
@@ -171,7 +180,7 @@ static void do_generational_gc_hook(int gen) {
 		}
 	}
 
-	orig_do_gc(gen);
+	timed_do_gc(gen);
 	if (*gc_state == 0) {
 		frames_since_gc = 0;
 		last_room = *gc_current_room;

@@ -1,6 +1,7 @@
 ## What and why
 
-<!-- What changes in the game, where, and the measured gain (ms/frame, fps) with the harness or room used. -->
+<!-- What changes in the game, where, and the measured gain (ms/frame, fps) with the harness or room used.
+     The default log's [ROOMPERF] and [SLOW] lines give per-room fps and process/swap ms without debugMode. -->
 
 ## Checklist
 
@@ -14,4 +15,7 @@
 - [ ] Install order: any dependency on another install (runs after X, wraps Y, hooks the same function as Z) is stated
       here and in a comment at the install site. No second `entry_hook` on a function another module already hooks
       (the `[HOOKS]` log line names conflicts).
+- [ ] Logging: the log is on by default (`logging=1`). New lines that can repeat (per frame, draw, instance, sound,
+      file) go in the module's `xxx_report()` or behind `debugMode`/an `exp_*` flag; the default log only gets
+      install lines and rare events. No heap walks (`vglMemFree`) or trial allocations for a default-log line.
 - [ ] Built with `uv run build.py --no-deps` ("Built target" present, no errors); tested on a Vita (rooms, fps).

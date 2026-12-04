@@ -205,6 +205,7 @@ void loadConfig(const char *game) {
 			else if (strcmp("platTarget", buffer) == 0 && value >= 0 && value < YYL_PLATFORM_COUNT) platTarget = value;
 			else if (strcmp("debugShaders", buffer) == 0) debugShaders = value;
 			else if (strcmp("debugMode", buffer) == 0) debugMode = value;
+			else if (strcmp("logging", buffer) == 0) { extern int log_setting; log_setting = value; }
 			else if (strcmp("memOverlay", buffer) == 0) mem_overlay = value;
 			else if (strcmp("maxVoices", buffer) == 0) { extern int max_voices; max_voices = value; }
 			else if (strcmp("audioGrain", buffer) == 0) { extern int opensles_grain; opensles_grain = value; }
@@ -362,10 +363,25 @@ static int read_runner_entry(unzFile apk, void *buffer, size_t size) {
 /*
  * Log lines are buffered in memory and written by a thread on the cores the game thread doesn't use, so logging
  * never blocks the game thread on memory card writes.
+ *
+ * The log is on by default (logging=0 in yyl.cfg turns it off) and opens once yyl.cfg is read. Without debugMode
+ * its size is bounded. A launch's log is yyl.log, plus yyl.1.log once it passed LOG_FILE_CAP: then yyl.log moves to
+ * yyl.1.log (replacing it) and the run goes on in a new yyl.log, so a long run keeps its last 1-2 caps of lines.
+ * The next launch moves both to yyl.old.log and yyl.old.1.log, where the previous run's lines (a crash's) stay
+ * untouched however long this run gets. The four files stay under 4 * LOG_FILE_CAP. debugMode=1 appends to yyl.log
+ * across launches with no limit, as the test scripts expect.
  */
-#define LOG_PATH "ux0:data/gms/shared/yyl.log"
+#define LOG_DIR "ux0:data/gms/shared/"
+#define LOG_PATH LOG_DIR "yyl.log"
+#define LOG_PART_PATH LOG_DIR "yyl.1.log"
+#define LOG_OLD_PATH LOG_DIR "yyl.old.log"
+#define LOG_OLD_PART_PATH LOG_DIR "yyl.old.1.log"
 #define LOG_BUF_SIZE (64 * 1024)
+#define LOG_FILE_CAP (1024 * 1024)
 
+int log_setting = 1; // logging in yyl.cfg
+int log_enabled; // set once yyl.cfg is read: logging or debugMode
+static int log_file_bytes; // written to the current yyl.log (size-limited log only)
 static char log_buf[LOG_BUF_SIZE];
 static char log_flush_buf[LOG_BUF_SIZE];
 static int log_len = 0;
@@ -375,6 +391,26 @@ static SceKernelLwMutexWork android_log_mutex; // the runner logs from several t
 static pthread_once_t log_once = PTHREAD_ONCE_INIT;
 static int log_ready = 0;
 
+static int log_write_all(SceUID fd, const char *data, int len) {
+	int written = 0;
+	while (written < len) {
+		int n = sceIoWrite(fd, data + written, len - written);
+		if (n <= 0)
+			break;
+		written += n;
+	}
+	return written;
+}
+
+// from becomes to, replacing it (a missing from leaves no to). Returns sceIoRename's result.
+static int log_move(const char *from, const char *to) {
+	sceIoRemove(to);
+	return sceIoRename(from, to);
+}
+
+static int log_truncate; // the next flush starts yyl.log over: it couldn't be moved away (size-limited log only)
+static unsigned log_dropped_lines; // size-limited log: lines dropped because the buffer was full (under log_mutex)
+
 void debug_flush() {
 	if (!__atomic_load_n(&log_ready, __ATOMIC_ACQUIRE))
 		return;
@@ -383,17 +419,34 @@ void debug_flush() {
 	int len = log_len;
 	sceClibMemcpy(log_flush_buf, log_buf, len);
 	log_len = 0;
+	unsigned dropped = log_dropped_lines;
+	log_dropped_lines = 0;
 	sceKernelUnlockLwMutex(&log_mutex, 1);
-	if (len) {
-		SceUID fd = sceIoOpen(LOG_PATH, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
+	if (len || dropped) {
+		char note[160];
+		int note_len = 0;
+		if (!debugMode && log_file_bytes && log_file_bytes + len > LOG_FILE_CAP) {
+			int r = log_move(LOG_PATH, LOG_PART_PATH);
+			if (r < 0) // yyl.log stays: start it over rather than let it grow past the limit
+				log_truncate = 1;
+			note_len = snprintf(note, sizeof(note), r < 0 ?
+				"[LOG] log size limit reached; yyl.log could not be moved to yyl.1.log (0x%08X): this run's earlier lines are gone\n" :
+				"[LOG] log size limit reached: the earlier lines of this run are in yyl.1.log\n", r);
+			log_file_bytes = 0;
+		}
+		if (dropped && note_len < (int)sizeof(note) - 1)
+			note_len += snprintf(note + note_len, sizeof(note) - note_len,
+				"[LOG] %u lines not logged: the log buffer was full\n", dropped);
+		if (note_len > (int)sizeof(note) - 1)
+			note_len = sizeof(note) - 1;
+		int flags = SCE_O_WRONLY | SCE_O_CREAT | (log_truncate ? SCE_O_TRUNC : SCE_O_APPEND);
+		log_truncate = 0;
+		SceUID fd = sceIoOpen(LOG_PATH, flags, 0777);
 		if (fd >= 0) {
-			int written = 0;
-			while (written < len) {
-				int n = sceIoWrite(fd, log_flush_buf + written, len - written);
-				if (n <= 0)
-					break;
-				written += n;
-			}
+			if (note_len > 0)
+				log_file_bytes += log_write_all(fd, note, note_len);
+			int written = log_write_all(fd, log_flush_buf, len);
+			log_file_bytes += written;
 			if (sceIoClose(fd) < 0 || written != len)
 				sceClibPrintf("Short write or close failure for %s\n", LOG_PATH);
 		}
@@ -430,7 +483,18 @@ static void log_init() {
 	if (thid < 0 || sceKernelStartThread(thid, 0, NULL) < 0) {
 		if (thid >= 0)
 			sceKernelDeleteThread(thid);
-		log_sync = 1; // no writer thread: flush after every line like the original logger
+		// No writer thread: the debug log flushes after every line like the original logger; the default log is
+		// turned off rather than write to the card on the game thread
+		if (debugMode)
+			log_sync = 1;
+		else
+			log_enabled = 0;
+	}
+	if (!debugMode) { // this launch starts a new yyl.log; the previous launch's files become yyl.old*.log
+		SceIoStat st;
+		if (log_move(LOG_PATH, LOG_OLD_PATH) < 0 && sceIoGetstat(LOG_PATH, &st) >= 0)
+			log_truncate = 1; // it couldn't be moved: start it over rather than append past the limit
+		log_move(LOG_PART_PATH, LOG_OLD_PART_PATH);
 	}
 	__atomic_store_n(&log_ready, 1, __ATOMIC_RELEASE);
 }
@@ -478,7 +542,7 @@ static int log_formatf(char *out, int cap, const char *fmt, ...) {
 }
 
 int debugPrintf(char *text, ...) {
-	if (!debugMode || !log_available())
+	if (!log_enabled || !log_available())
 		return 0;
 	uint32_t printf_t0 = sceKernelGetProcessTimeLow();
 
@@ -533,6 +597,15 @@ int debugPrintf(char *text, ...) {
 		}
 	}
 	sceKernelLockLwMutex(&log_mutex, 1, NULL);
+	if (!debugMode && log_len + len > LOG_BUF_SIZE) {
+		// The default log never writes to the card from the calling thread (the game thread, or a runner thread
+		// holding android_log_mutex): the line is dropped and counted, and the writer notes it
+		log_dropped_lines++;
+		sceKernelUnlockLwMutex(&log_mutex, 1);
+		if (string != local)
+			free(string);
+		return 0;
+	}
 	while (log_len + len > LOG_BUF_SIZE) {
 		sceKernelUnlockLwMutex(&log_mutex, 1);
 		debug_flush();
@@ -642,57 +715,112 @@ int scandir_hook(const char *dir, struct android_dirent ***namelist,
 	return pos;
 }
 
-// The runner can log the same warning dozens of times per frame (e.g. "Index did not map to an existing
-// audio asset" for every finished sound while the death slow-down repitches them: ~60 per frame). Writing
-// each one costs the game thread time and, once the log buffer fills, a synchronous card write. Repeats
-// of the previous message within a second are only counted and summarised once the burst ends. (The runner passes most
-// messages through one "%s" format, so this compares the formatted text.)
-static int log_is_repeat(const char *msg) {
-	static char last[256];
-	static uint32_t repeats, last_time;
+/*
+ * Runner output: __android_log_print/vprint ("[LOG] tag:", the game's show_debug_message), the runner's printf
+ * ("[PRINTF]"), YYError ("[YYERROR]") and its console ("[DBG]"). The runner can repeat a message
+ * thousands of times: "Unable to find any instance for object index ..." from printf 4-13 times a frame for seconds
+ * in chinatown_6 and club_6 (up to ~780 lines a second), "Index did not map to an existing audio asset" ~60 times a
+ * frame in the death slow-down. A message identical to the previous one (first 255 characters) within a second is
+ * only counted. Logged lines also take a token from a bucket of RUNNER_LOG_BURST refilled at RUNNER_LOG_RATE a
+ * second: boot and a save load log ~100 distinct lines in a second and pass, a storm of differing lines is held to
+ * the rate. Lines without a token are only counted. Both counts are logged afterwards. Messages are formatted by
+ * log_format (a plain "%s" not at all), so a counted repeat costs a few microseconds and a line without a token a
+ * time read.
+ */
+#define RUNNER_LOG_RATE 50
+#define RUNNER_LOG_BURST 400
+
+static int runner_log(const char *prefix, const char *tag, const char *fmt, va_list list) {
+	if (!log_enabled || !log_available() || !fmt)
+		return 0;
+	static char string[0x8000], last[256];
+	static uint32_t repeats, last_time, tokens = RUNNER_LOG_BURST, refill_time, over_budget;
+	const uint32_t token_us = 1000000 / RUNNER_LOG_RATE;
+	sceKernelLockLwMutex(&android_log_mutex, 1, NULL);
 	uint32_t now = sceKernelGetProcessTimeLow();
-	if (!strncmp(msg, last, sizeof(last) - 1) && now - last_time < 1000000) {
+	uint32_t earned = (now - refill_time) / token_us;
+	if (earned >= RUNNER_LOG_BURST - tokens) {
+		tokens = RUNNER_LOG_BURST;
+		refill_time = now;
+	} else if (earned) {
+		tokens += earned;
+		refill_time += earned * token_us;
+	}
+	if (!tokens) {
+		over_budget++;
+		sceKernelUnlockLwMutex(&android_log_mutex, 1);
+		return 0;
+	}
+	if (over_budget) {
+		debugPrintf("[LOG] (%u runner lines not logged: over %d a second)\n", over_budget, RUNNER_LOG_RATE);
+		over_budget = 0;
+	}
+	const char *text;
+	if (fmt[0] == '%' && fmt[1] == 's' && !fmt[2]) {
+		text = va_arg(list, const char *);
+		if (!text)
+			text = "(null)";
+	} else {
+		va_list copy;
+		va_copy(copy, list);
+		if (log_format(string, sizeof(string), fmt, copy) < 0)
+			vsnprintf(string, sizeof(string), fmt, list);
+		va_end(copy);
+		text = string;
+	}
+	if (!strncmp(text, last, sizeof(last) - 1) && now - last_time < 1000000) {
 		repeats++;
 		last_time = now;
-		return 1;
+		sceKernelUnlockLwMutex(&android_log_mutex, 1);
+		return 0;
 	}
-	last_time = now;
 	if (repeats)
 		debugPrintf("[LOG] (previous message repeated %u more times)\n", repeats);
-	strncpy(last, msg, sizeof(last) - 1);
 	repeats = 0;
+	last_time = now;
+	strncpy(last, text, sizeof(last) - 1);
+	tokens--;
+	int len = strlen(text); // without its line break: the runner's printf ends lines itself, other output doesn't
+	while (len && (text[len - 1] == '\n' || text[len - 1] == '\r'))
+		len--;
+	if (text != string) {
+		len = len < (int)sizeof(string) - 1 ? len : (int)sizeof(string) - 1;
+		memcpy(string, text, len);
+	}
+	string[len] = 0;
+	if (tag)
+		debugPrintf("%s %s: %s\n", prefix, tag, string);
+	else
+		debugPrintf("%s %s\n", prefix, string);
+	sceKernelUnlockLwMutex(&android_log_mutex, 1);
 	return 0;
 }
 
 int __android_log_print(int prio, const char *tag, const char *fmt, ...) {
-	if (!debugMode || !log_available())
-		return 0;
-
 	va_list list;
-	static char string[0x8000];
-
-	sceKernelLockLwMutex(&android_log_mutex, 1, NULL);
 	va_start(list, fmt);
-	vsnprintf(string, sizeof(string), fmt, list);
+	runner_log("[LOG]", tag, fmt, list);
 	va_end(list);
-	if (!log_is_repeat(string))
-		debugPrintf("[LOG] %s: %s\n", tag, string);
-	sceKernelUnlockLwMutex(&android_log_mutex, 1);
 	return 0;
 }
 
 int __android_log_vprint(int prio, const char *tag, const char *fmt, va_list list) {
-	if (!debugMode || !log_available())
-		return 0;
+	return runner_log("[LOGV]", tag, fmt, list);
+}
 
-	static char string[0x8000];
-
-	sceKernelLockLwMutex(&android_log_mutex, 1, NULL);
-	vsnprintf(string, sizeof(string), fmt, list);
+int runner_printf(const char *fmt, ...) {
+	va_list list;
+	va_start(list, fmt);
+	runner_log("[PRINTF]", NULL, fmt, list);
 	va_end(list);
-	if (!log_is_repeat(string))
-		debugPrintf("[LOGV] %s: %s\n", tag, string);
-	sceKernelUnlockLwMutex(&android_log_mutex, 1);
+	return 0;
+}
+
+static int runner_yyerror(const char *fmt, ...) {
+	va_list list;
+	va_start(list, fmt);
+	runner_log("[YYERROR]", NULL, fmt, list);
+	va_end(list);
 	return 0;
 }
 
@@ -1010,19 +1138,12 @@ int GetEnv(void *vm, void **env, int r2) {
 	return 0;
 }
 
+// The runner's console output (TRelConsole/TErrStreamConsole::Output)
 int DebugPrintf(int *target, const char *fmt, ...) {
-	if (!debugMode || !log_available())
-		return 0;
-
 	va_list list;
-	static char string[0x8000]; // shared: runner threads call this concurrently, so format under the lock
-
-	sceKernelLockLwMutex(&android_log_mutex, 1, NULL);
 	va_start(list, fmt);
-	vsnprintf(string, sizeof(string), fmt, list);
+	runner_log("[DBG]", NULL, fmt, list);
 	va_end(list);
-	debugPrintf("[DBG] %s\n", string);
-	sceKernelUnlockLwMutex(&android_log_mutex, 1);
 	return 0;
 }
 
@@ -1148,7 +1269,10 @@ void main_loop() {
 					sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT); // also keeps the display on
 				}
 				hang_set_stage(HANG_STAGE_REPORT);
-				frame_profile(prof_t0, prof_t1, sceKernelGetProcessTimeWide());
+				uint64_t prof_t2 = sceKernelGetProcessTimeWide();
+				extern void perf_log_frame(uint64_t start, uint64_t processed, uint64_t swapped);
+				perf_log_frame(prof_t0, prof_t1, prof_t2);
+				frame_profile(prof_t0, prof_t1, prof_t2);
 			}
 		}
 	}
@@ -1687,15 +1811,11 @@ void patch_runner(void) {
 	so_symbol_fix_ldmia(&yoyoloader_mod, "_Z11Shader_LoadPhjS_");
 	so_symbol_fix_ldmia(&yoyoloader_mod, "_Z10YYGetInt32PK6RValuei");
 
-	if (debugMode) {
-		hook_addr(so_symbol(&yoyoloader_mod, "_ZN11TRelConsole6OutputEPKcz"), (uintptr_t)&DebugPrintf);
-		hook_addr(so_symbol(&yoyoloader_mod, "_ZN17TErrStreamConsole6OutputEPKcz"), (uintptr_t)&DebugPrintf);
-		hook_addr(so_symbol(&yoyoloader_mod, "_Z7YYErrorPKcz"), (uintptr_t)&debugPrintf);
-	} else {
-		hook_addr(so_symbol(&yoyoloader_mod, "_ZN11TRelConsole6OutputEPKcz"), (uintptr_t)&ret0);
-		hook_addr(so_symbol(&yoyoloader_mod, "_ZN17TErrStreamConsole6OutputEPKcz"), (uintptr_t)&ret0);
-		hook_addr(so_symbol(&yoyoloader_mod, "_Z7YYErrorPKcz"), (uintptr_t)&ret0);
-	}
+	// The runner's console and GML errors go to the log (runner_log: deduplicated, rate limited, nothing with
+	// logging=0) and return at once, as they did when stubbed out
+	hook_addr(so_symbol(&yoyoloader_mod, "_ZN11TRelConsole6OutputEPKcz"), (uintptr_t)&DebugPrintf);
+	hook_addr(so_symbol(&yoyoloader_mod, "_ZN17TErrStreamConsole6OutputEPKcz"), (uintptr_t)&DebugPrintf);
+	hook_addr(so_symbol(&yoyoloader_mod, "_Z7YYErrorPKcz"), (uintptr_t)&runner_yyerror);
 }
 
 void patch_runner_post_init(void) {
@@ -2951,7 +3071,7 @@ static so_default_dynlib default_dynlib[] = {
 	{ "posix_memalign", (uintptr_t)&posix_memalign },
 	{ "pow", (uintptr_t)&pow },
 	{ "powf", (uintptr_t)&powf },
-	{ "printf", (uintptr_t)&debugPrintf },
+	{ "printf", (uintptr_t)&runner_printf },
 	{ "pthread_attr_destroy", (uintptr_t)&pthread_attr_destroy_soloader },
 	{ "pthread_attr_init", (uintptr_t)&pthread_attr_init_soloader },
 	{ "pthread_attr_setdetachstate", (uintptr_t)&pthread_attr_setdetachstate_soloader },
@@ -3226,7 +3346,7 @@ int GetStaticMethodID(void *env, void *class, const char *name, const char *sig)
 void CallStaticVoidMethodV(void *env, void *obj, int methodID, uintptr_t *args) {
 	switch (methodID) {
 	case SHOW_MESSAGE:
-		debugPrintf(args[0]);
+		debugPrintf("%s\n", (const char *)args[0]);
 		break;
 	case INPUT_STRING_ASYNC:
 		init_ime_dialog(args[0], args[1]);
@@ -3849,6 +3969,7 @@ void *pthread_main(void *arg) {
 		"PS4"
 	};
 	loadConfig(game_name);
+	log_enabled = log_setting || debugMode; // lines logged before this are dropped (the [BOOT] marks are kept)
 	boot_mark("yyl.cfg read");
 	boot_marks_flush();
 	heavy_profiling = debugMode && file_exists("ux0:data/gms/shared/profile");
