@@ -24,7 +24,8 @@ install it over the old one. Saves are kept. Older builds kept the shader cache 
 `KTNZ00001/v2` (512 folders); current builds compile a new cache once, on the first launch after the update, and
 never read that folder again, so it can be deleted.
 
-With `debugMode=1` in `yyl.cfg` the log goes to `ux0:data/gms/shared/yyl.log`.
+The game writes a log to `ux0:data/gms/shared/yyl.log` and keeps the previous launch's log as `yyl.old.log`. The log
+files stay under 4 MB in all. `logging=0` in `yyl.cfg` turns the log off ([settings](docs/settings.md)).
 
 ### Moving progress between PC and Vita
 

@@ -451,6 +451,8 @@ static void decode_retry_frame(void) {
 	}
 }
 
+extern uint32_t perf_page_loads, perf_page_load_us; // perf_log.c
+
 static int load_hook(void *tex, int mip) {
 	uint32_t t0 = sceKernelGetProcessTimeLow();
 	size_t spill = vgl_gpu_fallback_bytes;
@@ -491,11 +493,20 @@ static int load_hook(void *tex, int mip) {
 		}
 		track[k].evicted = 0;
 	}
-	if (debugMode) {
+	uint32_t load_us = sceKernelGetProcessTimeLow() - t0;
+	perf_page_loads++;
+	perf_page_load_us += load_us;
+	if (!debugMode) { // the default log: [TEXLOAD] without the vitaGL heap walk
+		unsigned w = 0, h = 0;
+		wad_page(tex, &w, &h);
+		debugPrintf("[PAGE] page %d %ux%u in %.1f ms%s%s\n", page_index(tex), w, h, load_us / 1000.0f,
+			vgl_failed_allocs != failed ? " NOT ALLOCATED (draws blank)" :
+			vgl_gpu_fallback_bytes != spill ? " OUTSIDE VRAM" : "", again);
+	} else {
 		unsigned w = 0, h = 0;
 		wad_page(tex, &w, &h);
 		debugPrintf("[TEXLOAD] page %d %ux%u in %.1f ms%s%s | free vram %uKB\n", page_index(tex), w, h,
-			(sceKernelGetProcessTimeLow() - t0) / 1000.0f, vgl_failed_allocs != failed ? " NOT ALLOCATED (draws blank)" :
+			load_us / 1000.0f, vgl_failed_allocs != failed ? " NOT ALLOCATED (draws blank)" :
 			vgl_gpu_fallback_bytes != spill ? " OUTSIDE VRAM" : "", again,
 			vglMemFree(VGL_MEM_VRAM) / 1024);
 	}

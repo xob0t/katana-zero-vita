@@ -34,25 +34,27 @@ body:
   - type: markdown
     attributes:
       value: |
-        ### How to enable logging and find your logs
+        ### Where to find your logs
 
-        1. Open VitaShell (or connect over USB/FTP) and create or edit **`ux0:data/gms/katanazero/yyl.cfg`** (create the folders if they do not exist yet).
-        2. Add the following line:
-           ```ini
-           debugMode=1
-           ```
-           *(Optional: for performance or stutter reports, also create an empty file at **`ux0:data/gms/shared/profile`** to record per-event frame timings.)*
-        3. If **`ux0:data/gms/shared/yyl.log`** already exists, delete it first (the loader appends across launches, so removing the old file keeps the log focused on this run).
-        4. Launch Katana ZERO and reproduce the issue.
-        5. Copy the log from **`ux0:data/gms/shared/yyl.log`** and paste it or drag-and-drop it below.
-        6. If the game crashed with a `C2-12828-1` error, also check **`ux0:data/`** for the newest `psp2core-*.psp2dmp` crash dump and note or attach it if helpful.
-        7. Remove `debugMode=1` (and `profile` if created) when finished so logging does not add overhead during normal play.
+        The game writes a log on every launch (unless `logging=0` is set in `yyl.cfg`). It includes a performance
+        summary for each room, so for slowdowns and stutters say which room and roughly when.
+
+        1. Reproduce the issue.
+        2. Copy every **`yyl*.log`** file from **`ux0:data/gms/shared/`** with VitaShell (or over USB/FTP) and drop
+           them below. `yyl.log` is the latest launch. If you launched the game again after the problem (for example
+           after a crash), the run with the problem is **`yyl.old.log`**.
+        3. If the game crashed with a `C2-12828-1` error, also check **`ux0:data/`** for the newest
+           `psp2core-*.psp2dmp` crash dump and note or attach it if helpful.
+
+        If asked for a detailed performance log, add `debugMode=1` to **`ux0:data/gms/katanazero/yyl.cfg`** (and
+        optionally create an empty file at **`ux0:data/gms/shared/profile`**). This adds a profiling report to the
+        log every 2 seconds. It costs some performance, so remove both afterwards.
 
   - type: textarea
     id: logs
     attributes:
       label: Logs (`yyl.log`)
-      description: Drag and drop `ux0:data/gms/shared/yyl.log` here, or paste the relevant lines (especially the startup banner and the end around the issue).
+      description: Drag and drop the `yyl*.log` files from `ux0:data/gms/shared/` here, or paste the relevant lines.
       placeholder: Drop yyl.log here or paste log lines...
     validations:
       required: false
@@ -61,7 +63,7 @@ body:
     id: config
     attributes:
       label: Custom `yyl.cfg` (if modified)
-      description: Paste `ux0:data/gms/katanazero/yyl.cfg` if you changed any settings beyond `debugMode=1`.
+      description: Paste `ux0:data/gms/katanazero/yyl.cfg` if you changed any settings.
       render: ini
     validations:
       required: false
