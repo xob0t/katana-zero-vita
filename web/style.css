@@ -78,7 +78,7 @@ body.dragging .release { display: grid; }
 
 .log { margin-top: 18px; color: var(--dim); }
 .log summary { cursor: pointer; text-transform: uppercase; }
-.log pre { margin: 8px 0 0; font: 18px/1.3 var(--osd); white-space: pre-wrap; }
+.log pre { margin: 8px 0 0; font: 18px/1.3 var(--osd); white-space: pre-wrap; overflow-wrap: anywhere; }
 
 ol, ul { margin: 0; padding-left: 0; list-style: none; }
 ol { counter-reset: n; }

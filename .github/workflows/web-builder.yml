@@ -56,6 +56,7 @@ jobs:
           # The page loads web/, the APK scripts from scripts/ and the LiveArea template, all relative to the site root
           mkdir -p site/web/base site/scripts site/livearea
           cp -r web/. site/web/
+          uv run --locked python scripts/stage_pyodide.py site/web/base/pyodide
           cp scripts/prepare_apk.py scripts/patch_plt_calls.py scripts/vita_glyphs.py scripts/extract_art.py \
              scripts/make_livearea.py scripts/make_trophies.py site/scripts/
           cp livearea/template.xml site/livearea/

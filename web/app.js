@@ -106,22 +106,35 @@ function onWorkerMessage({ data }) {
   render();
 }
 
-function onWorkerCrash(event) {
-  // usually the tab running out of memory; every pending call fails and the next call starts a fresh worker
-  const reason = `The builder stopped (${event.message || 'no details'}). The browser may have run out of memory: ` +
-    'close other tabs and try again.';
+function stopWorker(reason) {
   for (const { reject } of waiting.values()) reject(new Error(reason));
   waiting.clear();
-  worker.terminate();
+  worker?.terminate();
   worker = null;
 }
 
-function call(fn, ...args) {
-  if (!worker) {
+async function startWorker() {
+  // Pyodide can leave startup pending if WebAssembly fails to initialize. Never time out APK processing.
+  const timer = setTimeout(() => stopWorker('Timed out loading the builder.'), 180000);
+  try {
     worker = new Worker('worker.js', { type: 'module' });
     worker.addEventListener('message', onWorkerMessage);
-    worker.addEventListener('error', onWorkerCrash);
+    worker.addEventListener('error', (event) => {
+      stopWorker(event.message || 'The browser stopped the builder worker.');
+    });
+    await call('start');
+  } catch (e) {
+    // A worker can cache a failed import. Start fresh on the next attempt.
+    stopWorker(e.message);
+    deck.log.push(e.message);
+    throw new Error('Could not start the builder. Check your connection and retry in an up-to-date browser. ' +
+      'See the build log for details.');
+  } finally {
+    clearTimeout(timer);
   }
+}
+
+function call(fn, ...args) {
   const id = ++lastId;
   return new Promise((resolve, reject) => {
     waiting.set(id, { resolve, reject });
@@ -142,6 +155,7 @@ async function insert(file) {
   render();
   let verdict;
   try {
+    if (!worker) await startWorker();
     verdict = await call('check', file);
   } catch (e) {
     verdict = { ok: false, error: e.message };
