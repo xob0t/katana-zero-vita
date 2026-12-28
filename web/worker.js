@@ -3,7 +3,7 @@
 //
 // The page calls the functions in `api` by name: it posts {id, fn, args} and gets back {id, result} or
 // {id, failure}. While a build runs, {event: 'line', text} and {event: 'step', fraction, text} arrive in between.
-import { loadPyodide } from 'https://cdn.jsdelivr.net/pyodide/v314.0.8/full/pyodide.mjs';
+const RUNTIME = new URL('./base/pyodide/', import.meta.url).href;
 
 // GitHub Pages serves the repository itself, so these are the files in web/ and scripts/ of the same commit
 const SCRIPTS = ['builder.py', '../scripts/prepare_apk.py', '../scripts/patch_plt_calls.py',
@@ -17,7 +17,7 @@ const OPTIONAL_BASE = {
 };
 const VPK = '/out/KatanaZero.vpk';
 
-let python = null;    // Promise of the Pyodide instance with builder imported
+let py = null;        // Pyodide instance with builder imported
 let apk = null;       // path of the mounted APK once check() accepted it
 
 async function download(url) {
@@ -27,11 +27,13 @@ async function download(url) {
 }
 
 async function startPython() {
-  const py = await loadPyodide();
+  // Import inside the request handler so a failed module download reaches the page with its details.
+  const { loadPyodide } = await import(RUNTIME + 'pyodide.mjs');
+  const py = await loadPyodide({ indexURL: RUNTIME, packageBaseUrl: RUNTIME });
   // loadPackage reports a failed download to errorCallback instead of throwing
   const failed = [];
-  await py.loadPackage(['lz4', 'pillow', 'micropip'], { messageCallback() {}, errorCallback: (m) => failed.push(m) });
-  if (failed.length) throw new Error(`Could not download the builder. Check the connection and try again. (${failed[0]})`);
+  await py.loadPackage(['lz4', 'pillow'], { messageCallback() {}, errorCallback: (m) => failed.push(m) });
+  if (failed.length) throw new Error(failed.join('\n'));
   for (const dir of ['/py', '/base', '/out']) py.FS.mkdirTree(dir);
   const files = [
     ...SCRIPTS.map((url) => [url, '/py/' + url.split('/').pop()]),
@@ -43,21 +45,19 @@ async function startPython() {
       py.FS.writeFile('/base/' + name, await download(url));
     } catch { /* optional metadata absent in a local checkout without base/ */ }
   }
-  await py.runPythonAsync('import micropip\nawait micropip.install("pyelftools==0.33")');
+  py.unpackArchive(await download(RUNTIME + 'pyelftools.zip'), 'zip', { extractDir: '/py' });
   py.runPython('import sys\nsys.path.insert(0, "/py")\nimport builder');
   return py;
 }
 
-function pythonReady() {
-  python ??= startPython().catch((e) => { python = null; throw e; });
-  return python;
-}
-
 const api = {
+  async start() {
+    py = await startPython();
+  },
+
   // Mounts the APK and asks builder.inspect() whether it can be used
-  async check(file) {
+  check(file) {
     apk = null;
-    const py = await pythonReady();
     if (py.FS.analyzePath('/apk').exists) {
       try { py.FS.unmount('/apk'); } catch { /* only made, never mounted */ }
     } else {
@@ -70,9 +70,8 @@ const api = {
   },
 
   // Builds the VPK and hands it over as a Blob
-  async build() {
+  build() {
     if (!apk) throw new Error('Choose your APK first.');
-    const py = await pythonReady();
     py.globals.get('builder').build(apk, VPK, '/base', true,
       (text) => self.postMessage({ event: 'line', text }),
       (fraction, text) => self.postMessage({ event: 'step', fraction, text }));

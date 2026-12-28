@@ -56,6 +56,7 @@ jobs:
           # The page loads web/, the APK scripts from scripts/ and the LiveArea template, all relative to the site root
           mkdir -p site/web/base site/scripts site/livearea
           cp -r web/. site/web/
+          uv run --locked python scripts/stage_pyodide.py site/web/base/pyodide
           cp scripts/prepare_apk.py scripts/patch_plt_calls.py scripts/vita_glyphs.py scripts/extract_art.py \
              scripts/make_livearea.py scripts/make_trophies.py site/scripts/
           cp livearea/template.xml site/livearea/
@@ -72,6 +73,21 @@ jobs:
       - uses: actions/upload-pages-artifact@v5
         with:
           path: site
+
+  web-startup:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: actions/download-artifact@v8
+        with:
+          name: github-pages
+      - name: Test the Pages artifact with external requests blocked
+        run: |
+          mkdir site
+          tar -xf artifact.tar -C site
+          uv run --no-project --with playwright --python 3.14 python tests/web_startup.py site --channel chrome
 
   # Host tests that need no game files: docs vs code, and the background save writer, plain and under the sanitizers
   host-tests:
@@ -132,7 +148,7 @@ jobs:
 
   deploy:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: web-startup
     runs-on: ubuntu-latest
     permissions:
       pages: write

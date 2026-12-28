@@ -42,5 +42,15 @@ so it makes the same `game.apk` as the command line. Pushing a version tag (`v*`
 `.github/workflows/web-builder.yml`, which builds the loader and publishes the page with it to GitHub Pages; pull
 requests only build it, as an artifact to test first. The app version the Vita shows (`APP_VER` in `param.sfo`) comes
 from the latest `v*` tag: v1.3.0 becomes 01.30 (`loader/CMakeLists.txt`). To try the page locally, copy `build/app/eboot.bin` and
-`build/app/KatanaZero.vpk_param.sfo` (as `param.sfo`) to `web/base/` and serve the repository root
-(`python -m http.server`), then open `/web/`.
+`build/app/KatanaZero.vpk_param.sfo` (as `param.sfo`) to `web/base/`. Run
+`uv run --locked python scripts/stage_pyodide.py web/base/pyodide` to download the pinned Python runtime and
+packages. The deployment workflow does this too, so the browser can load the entire builder from GitHub Pages.
+Serve the repository root (`python -m http.server`), then open `/web/`.
+
+To test startup without an APK, run the following from the prepared checkout. The test blocks external requests,
+simulates a failed runtime download and retries on the same page. Use `chrome` for Google Chrome or replace `.`
+with the path to an unpacked site artifact.
+
+```
+uv run --no-project --with playwright --python 3.14 python tests/web_startup.py . --channel msedge
+```
