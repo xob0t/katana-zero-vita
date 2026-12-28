@@ -25,6 +25,7 @@ def check(page, root):
     page.goto(SITE + "web/index.html")
     page.set_input_files("#file", APK)
     expect(page.locator("#status")).to_contain_text("Could not start the builder")
+    expect(page.locator("#log-box")).to_be_visible()
     expect(page.locator("#log")).to_contain_text("pyodide.mjs")
 
     # Retrying the same file without a reload must now reach Python's APK validation.

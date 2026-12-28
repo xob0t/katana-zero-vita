@@ -91,16 +91,18 @@ let worker = null;
 const waiting = new Map();
 let lastId = 0;
 
-function onWorkerMessage({ data }) {
+function onWorkerMessage({ currentTarget, data }) {
+  if (currentTarget !== worker) return;  // ignore queued events from a previous attempt
   if (data.event === 'line') {
     deck.log.push(data.text);
   } else if (data.event === 'step') {
     deck.step = [data.fraction, data.text];
   } else {
-    const { resolve, reject } = waiting.get(data.id);
+    const pending = waiting.get(data.id);
+    if (!pending) return;
     waiting.delete(data.id);
-    if ('failure' in data) reject(new Error(data.failure));
-    else resolve(data.result);
+    if ('failure' in data) pending.reject(new Error(data.failure));
+    else pending.resolve(data.result);
     return;
   }
   render();
@@ -120,6 +122,7 @@ async function startWorker() {
     worker = new Worker('worker.js', { type: 'module' });
     worker.addEventListener('message', onWorkerMessage);
     worker.addEventListener('error', (event) => {
+      if (event.currentTarget !== worker) return;
       stopWorker(event.message || 'The browser stopped the builder worker.');
     });
     await call('start');

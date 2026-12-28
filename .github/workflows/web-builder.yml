@@ -74,6 +74,21 @@ jobs:
         with:
           path: site
 
+  web-startup:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: actions/download-artifact@v8
+        with:
+          name: github-pages
+      - name: Test the Pages artifact with external requests blocked
+        run: |
+          mkdir site
+          tar -xf artifact.tar -C site
+          uv run --no-project --with playwright --python 3.14 python tests/web_startup.py site --channel chrome
+
   # Host tests that need no game files: docs vs code, and the background save writer, plain and under the sanitizers
   host-tests:
     runs-on: ubuntu-latest
@@ -133,7 +148,7 @@ jobs:
 
   deploy:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: web-startup
     runs-on: ubuntu-latest
     permissions:
       pages: write

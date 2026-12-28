@@ -34,6 +34,8 @@ def stage(out):
     packages = json.loads((out / "pyodide-lock.json").read_bytes())["packages"]
     for key in ("lz4", "pillow"):
         wheel = packages[key]
+        if wheel["depends"]:
+            raise ValueError(f"Stage the new dependencies of {key} before deploying: {wheel['depends']}")
         name = wheel["file_name"]
         url = f"https://cdn.jsdelivr.net/pyodide/v{VERSION}/full/{name}"
         (out / name).write_bytes(download(url, wheel["sha256"]))
